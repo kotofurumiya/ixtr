@@ -1,0 +1,55 @@
+[package]
+name = "ixtr"
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+lto = true
+opt-level = 3
+codegen-units = 4
+panic = "unwind"
+strip = "symbols"
+
+[lib]
+name = "ixtr"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ixtr"
+path = "src/main.rs"
+
+[[bench]]
+name = "bench_handler"
+harness = false
+
+[[bench]]
+name = "bench_server"
+harness = false
+
+[[bench]]
+name = "bench_throughput"
+harness = false
+
+[dev-dependencies]
+criterion = { version = "0.8", features = ["async_tokio"] }
+# test-util enables tokio::time::pause/advance and #[tokio::test(start_paused = true)]
+tokio = { version = "1", features = ["test-util"] }
+tokio-test = "0.4"
+tower = { version = "0.5", default-features = false, features = ["util"] }
+
+[dependencies]
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "macros", "signal", "sync", "time"] }
+tokio-util = "0.7"
+axum = "0.8"
+socket2 = { version = "0.6", features = ["all"] }
+rand = "0.10"
+futures = { version = "0.3", default-features = false, features = ["alloc"] }
+clap = { version = "4.6", features = ["derive"] }
+reqwest = { version = "0.13", features = ["json"] }
+ring = "0.17"
+base64 = "0.22"

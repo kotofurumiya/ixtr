@@ -1,0 +1,15 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    # Disable routine version-bump PRs; security updates are unaffected and will still be opened.
+    open-pull-requests-limit: 0
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # Disable routine version-bump PRs; security updates are unaffected and will still be opened.
+    open-pull-requests-limit: 0

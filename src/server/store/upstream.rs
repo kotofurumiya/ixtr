@@ -1,0 +1,548 @@
+//! Upstream response cache write: parses an upstream DNS response and populates
+//! the store via [`CacheUpdate`].
+//!
+//! Extracted from the old `DnsStore::write_from_upstream_validated` default method so that
+//! it is testable without a real store implementation, and to keep the trait minimal.
+
+use std::fmt;
+use std::sync::Arc;
+
+use crate::dns::dns_message::{
+    DnsMessage, DnsQuestion, RecordType, ResponseCode, wire::RawDnsWire,
+};
+use crate::dns::dnssec::ValidationState;
+
+use super::dns_store::{CacheUpdate, DnsStore};
+
+/// Fallback negative-cache TTL when the upstream Authority section has no SOA record.
+const DEFAULT_NEGATIVE_TTL: u32 = 60;
+
+/// Error returned by [`write_upstream_to_cache`].
+#[derive(Debug)]
+pub enum StoreWriteError {
+    /// Upstream response question section does not match the original query (anti-poisoning).
+    QuestionMismatch { expected: String, got: String },
+    /// An answer record's owner name falls outside the queried name set (anti-poisoning).
+    AnswerNameMismatch { qname: String, answer_name: String },
+}
+
+impl fmt::Display for StoreWriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::QuestionMismatch { expected, got } => write!(
+                f,
+                "upstream response question mismatch, discarding (expected {expected}, got {got})"
+            ),
+            Self::AnswerNameMismatch { qname, answer_name } => write!(
+                f,
+                "upstream answer name outside queried name set, discarding (query {qname}, answer {answer_name})"
+            ),
+        }
+    }
+}
+
+/// Parses an upstream response and writes cache entries via `store.update()`.
+///
+/// Positive responses store wire bytes with the given `state`. Negative responses
+/// (NXDOMAIN / NODATA) are cached with the supplied state as well.
+///
+/// Returns `Err(StoreWriteError::QuestionMismatch)` when the upstream response's question
+/// section does not match `orig_questions`, or `Err(StoreWriteError::AnswerNameMismatch)`
+/// when an answer's owner name falls outside the queried names; the caller is responsible
+/// for logging. Unparseable responses are silently ignored (returns `Ok`).
+pub fn write_upstream_to_cache<S: DnsStore>(
+    store: &S,
+    upstream_bytes: &[u8],
+    orig_questions: &[DnsQuestion],
+    state: ValidationState,
+    cache_positive_ttl_override: Option<u32>,
+    cache_negative_ttl_override: Option<u32>,
+) -> Result<(), StoreWriteError> {
+    let Ok(mut msg) = DnsMessage::from_bytes(upstream_bytes) else {
+        return Ok(());
+    };
+
+    // Reject mismatched question sections before any write (anti-poisoning).
+    if msg.questions.len() != orig_questions.len()
+        || msg
+            .questions
+            .iter()
+            .zip(orig_questions.iter())
+            .any(|(up_q, orig_q)| {
+                up_q.name != orig_q.name || up_q.record_type != orig_q.record_type
+            })
+    {
+        return Err(StoreWriteError::QuestionMismatch {
+            expected: orig_questions
+                .iter()
+                .map(|q| format!("{}/{:?}", q.name, q.record_type))
+                .collect::<Vec<_>>()
+                .join(","),
+            got: msg
+                .questions
+                .iter()
+                .map(|q| format!("{}/{:?}", q.name, q.record_type))
+                .collect::<Vec<_>>()
+                .join(","),
+        });
+    }
+
+    // Reject responses where answer records have names outside the queried name
+    // set (answer section poisoning). We only apply this when the answer section
+    // contains no CNAME records; CNAME chains introduce targets that are not
+    // in the original question set, which would require target decoding to
+    // validate correctly. Responses with CNAMEs are already guarded by the
+    // question-section check above.
+    let has_cname = msg
+        .answers
+        .iter()
+        .any(|rr| rr.record_type == RecordType::CNAME);
+    if !has_cname {
+        let valid: std::collections::HashSet<String> = msg
+            .questions
+            .iter()
+            .map(|q| q.name.to_string().to_lowercase())
+            .collect();
+        for rr in &msg.answers {
+            if !valid.contains(&rr.name.to_string().to_lowercase()) {
+                return Err(StoreWriteError::AnswerNameMismatch {
+                    qname: msg
+                        .questions
+                        .iter()
+                        .map(|q| q.name.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    answer_name: rr.name.to_string(),
+                });
+            }
+        }
+    }
+
+    // Strip OPT before caching: OPT is transport metadata added per-response on cache hits.
+    // Strip AD before caching: it is re-applied from ValidationState on cache hits,
+    // ensuring the AD decision is driven by the authoritative state rather than raw bytes.
+    msg.strip_opt();
+    let mut raw = RawDnsWire::from_bytes(msg.to_bytes());
+    raw.clear_authentic_data();
+    let wire = Arc::new(raw);
+    // Derive negative-cache retention from the SOA in the Authority section (RFC 2308 §5).
+    let neg_ttl = cache_negative_ttl_override
+        .unwrap_or_else(|| wire.extract_negative_ttl(DEFAULT_NEGATIVE_TTL));
+
+    match msg.header.response_code {
+        // NXDOMAIN: cache a name-level negative entry for each questioned domain.
+        // Pass the upstream wire so Authority (NSEC/NSEC3 + SOA) is preserved for cache hits.
+        ResponseCode::NameError => {
+            for q in &msg.questions {
+                store.update(CacheUpdate::Nxdomain {
+                    qname: q.name.to_string(),
+                    wire: Some(Arc::clone(&wire)),
+                    ttl_secs: Some(neg_ttl),
+                    state,
+                });
+            }
+        }
+        // Positive response: store raw wire bytes keyed by (qname, qtype) with state.
+        ResponseCode::NoError if !msg.answers.is_empty() => {
+            let min_ttl = cache_positive_ttl_override.unwrap_or_else(|| {
+                msg.answers
+                    .iter()
+                    .map(|r| r.ttl)
+                    .min()
+                    .unwrap_or(DEFAULT_NEGATIVE_TTL)
+            });
+            for q in &msg.questions {
+                store.update(CacheUpdate::Positive {
+                    qname: q.name.to_string(),
+                    qtype: q.record_type,
+                    wire: Arc::clone(&wire),
+                    ttl_secs: Some(min_ttl),
+                    state,
+                });
+            }
+        }
+        // NODATA: NOERROR with no answers - cache a type-level negative entry.
+        ResponseCode::NoError => {
+            for q in &msg.questions {
+                store.update(CacheUpdate::Nodata {
+                    qname: q.name.to_string(),
+                    qtype: q.record_type,
+                    ttl_secs: Some(neg_ttl),
+                });
+            }
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::dns_message::{
+        DnsHeader, DnsMessage, DnsQuestion, DnsResourceRecord, Domain, RecordClass, RecordType,
+    };
+    use crate::server::store::dns_store::{DnsStoreConfig, DnsStoreMemory, LookupResult};
+    use crate::utils::time::FakeClock;
+
+    fn make_query_questions(name: &str, qtype: RecordType) -> Vec<DnsQuestion> {
+        let domain = Domain::new(name);
+        vec![DnsQuestion {
+            size: domain.wire_len() + 4,
+            name: domain,
+            record_type: qtype,
+            record_class: RecordClass::IN,
+        }]
+    }
+
+    fn build_positive_response(name: &str, qtype: RecordType, rdata: &[u8]) -> Vec<u8> {
+        let domain = Domain::new(name);
+        let question = DnsQuestion {
+            size: domain.wire_len() + 4,
+            name: domain.clone(),
+            record_type: qtype,
+            record_class: RecordClass::IN,
+        };
+        let answer = DnsResourceRecord::new(domain, qtype, RecordClass::IN, 300, rdata.to_vec());
+        let mut header = DnsHeader::new();
+        header.query_response = true;
+        header.question_count = 1;
+        header.answer_count = 1;
+        DnsMessage {
+            header,
+            questions: vec![question],
+            answers: vec![answer],
+            authority: vec![],
+            additional: vec![],
+        }
+        .to_bytes()
+    }
+
+    fn build_nxdomain_response(name: &str, qtype: RecordType) -> Vec<u8> {
+        let domain = Domain::new(name);
+        let question = DnsQuestion {
+            size: domain.wire_len() + 4,
+            name: domain,
+            record_type: qtype,
+            record_class: RecordClass::IN,
+        };
+        let mut header = DnsHeader::new();
+        header.query_response = true;
+        header.question_count = 1;
+        header.response_code = crate::dns::dns_message::ResponseCode::NameError;
+        DnsMessage {
+            header,
+            questions: vec![question],
+            answers: vec![],
+            authority: vec![],
+            additional: vec![],
+        }
+        .to_bytes()
+    }
+
+    #[test]
+    fn write_upstream_to_cache_stores_positive_response() {
+        let store = DnsStoreMemory::new();
+        let questions = make_query_questions("example.com", RecordType::A);
+        let upstream = build_positive_response("example.com", RecordType::A, &[1, 2, 3, 4]);
+
+        write_upstream_to_cache(
+            &store,
+            &upstream,
+            &questions,
+            ValidationState::Secure,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let LookupResult::RawWire { state, .. } = store.lookup("example.com", RecordType::A) else {
+            panic!("expected RawWire after write");
+        };
+        assert_eq!(state, ValidationState::Secure);
+    }
+
+    #[test]
+    fn write_upstream_to_cache_stores_nxdomain() {
+        let store = DnsStoreMemory::new();
+        let questions = make_query_questions("gone.example.com", RecordType::A);
+        let upstream = build_nxdomain_response("gone.example.com", RecordType::A);
+
+        write_upstream_to_cache(
+            &store,
+            &upstream,
+            &questions,
+            ValidationState::Indeterminate,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            store.lookup("gone.example.com", RecordType::A),
+            LookupResult::Nxdomain { .. }
+        ));
+    }
+
+    #[test]
+    fn write_upstream_to_cache_rejects_question_mismatch() {
+        let store = DnsStoreMemory::new();
+        let orig_questions = make_query_questions("expected.com", RecordType::A);
+        // Build a response for a different name.
+        let upstream = build_positive_response("attacker.com", RecordType::A, &[1, 2, 3, 4]);
+
+        let result = write_upstream_to_cache(
+            &store,
+            &upstream,
+            &orig_questions,
+            ValidationState::Indeterminate,
+            None,
+            None,
+        );
+        assert!(
+            matches!(result, Err(StoreWriteError::QuestionMismatch { .. })),
+            "mismatched question must be rejected"
+        );
+        assert!(matches!(
+            store.lookup("expected.com", RecordType::A),
+            LookupResult::Miss
+        ));
+    }
+
+    #[test]
+    fn write_upstream_ad_zero_with_local_indeterminate_does_not_promote() {
+        // upstream AD=0, local Indeterminate → must remain Indeterminate in the cache.
+        let store = DnsStoreMemory::new();
+        let questions = make_query_questions("example.com", RecordType::A);
+        let upstream = build_positive_response("example.com", RecordType::A, &[1, 2, 3, 4]);
+
+        write_upstream_to_cache(
+            &store,
+            &upstream,
+            &questions,
+            ValidationState::Indeterminate,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let LookupResult::RawWire { state, .. } = store.lookup("example.com", RecordType::A) else {
+            panic!("expected RawWire");
+        };
+        assert_eq!(state, ValidationState::Indeterminate);
+    }
+
+    fn build_nodata_response(name: &str, qtype: RecordType) -> Vec<u8> {
+        let domain = Domain::new(name);
+        let question = DnsQuestion {
+            size: domain.wire_len() + 4,
+            name: domain,
+            record_type: qtype,
+            record_class: RecordClass::IN,
+        };
+        let mut header = DnsHeader::new();
+        header.query_response = true;
+        header.question_count = 1;
+        DnsMessage {
+            header,
+            questions: vec![question],
+            answers: vec![],
+            authority: vec![],
+            additional: vec![],
+        }
+        .to_bytes()
+    }
+
+    #[test]
+    fn positive_ttl_override_controls_cache_retention() {
+        let clock = FakeClock::new(0);
+        let store = DnsStoreMemory::with_config(DnsStoreConfig {
+            clock: clock.clone(),
+            max_entries: 1024,
+        });
+        let questions = make_query_questions("example.com", RecordType::A);
+        // Record has TTL=300 in the wire, but we override cache retention to 10s.
+        let upstream = build_positive_response("example.com", RecordType::A, &[1, 2, 3, 4]);
+
+        write_upstream_to_cache(
+            &store,
+            &upstream,
+            &questions,
+            ValidationState::Indeterminate,
+            Some(10),
+            None,
+        )
+        .unwrap();
+
+        // Still live just before expiry.
+        clock.set(9_999);
+        assert!(
+            matches!(
+                store.lookup("example.com", RecordType::A),
+                LookupResult::RawWire { .. }
+            ),
+            "entry must be live before override TTL elapses"
+        );
+
+        // Expired at exactly the override boundary.
+        clock.set(10_000);
+        assert!(
+            matches!(
+                store.lookup("example.com", RecordType::A),
+                LookupResult::Miss
+            ),
+            "entry must expire at override TTL, not at the record TTL"
+        );
+    }
+
+    #[test]
+    fn negative_ttl_override_controls_nxdomain_retention() {
+        let clock = FakeClock::new(0);
+        let store = DnsStoreMemory::with_config(DnsStoreConfig {
+            clock: clock.clone(),
+            max_entries: 1024,
+        });
+        let questions = make_query_questions("gone.example.com", RecordType::A);
+        // No SOA in Authority, so the fallback DEFAULT_NEGATIVE_TTL=60 would apply
+        // without an override.  We override to 5s.
+        let upstream = build_nxdomain_response("gone.example.com", RecordType::A);
+
+        write_upstream_to_cache(
+            &store,
+            &upstream,
+            &questions,
+            ValidationState::Indeterminate,
+            None,
+            Some(5),
+        )
+        .unwrap();
+
+        // Still live just before expiry.
+        clock.set(4_999);
+        assert!(
+            matches!(
+                store.lookup("gone.example.com", RecordType::A),
+                LookupResult::Nxdomain { .. }
+            ),
+            "NXDOMAIN must be live before override TTL elapses"
+        );
+
+        // Expired at the override boundary, not at DEFAULT_NEGATIVE_TTL=60s.
+        clock.set(5_000);
+        assert!(
+            matches!(
+                store.lookup("gone.example.com", RecordType::A),
+                LookupResult::Miss
+            ),
+            "NXDOMAIN must expire at override TTL, not at the fallback TTL"
+        );
+    }
+
+    #[test]
+    fn negative_ttl_override_controls_nodata_retention() {
+        let clock = FakeClock::new(0);
+        let store = DnsStoreMemory::with_config(DnsStoreConfig {
+            clock: clock.clone(),
+            max_entries: 1024,
+        });
+        let questions = make_query_questions("example.com", RecordType::AAAA);
+        // NODATA response (NOERROR, no answers). Override cache retention to 7s.
+        let upstream = build_nodata_response("example.com", RecordType::AAAA);
+
+        write_upstream_to_cache(
+            &store,
+            &upstream,
+            &questions,
+            ValidationState::Indeterminate,
+            None,
+            Some(7),
+        )
+        .unwrap();
+
+        clock.set(6_999);
+        assert!(
+            matches!(
+                store.lookup("example.com", RecordType::AAAA),
+                LookupResult::Nodata { .. }
+            ),
+            "NODATA must be live before override TTL elapses"
+        );
+
+        clock.set(7_000);
+        assert!(
+            matches!(
+                store.lookup("example.com", RecordType::AAAA),
+                LookupResult::Miss
+            ),
+            "NODATA must expire at override TTL"
+        );
+    }
+
+    // positive_ttl_override is set to 5s; negative responses must still use
+    // the DEFAULT_NEGATIVE_TTL (60s) because the overrides are independent.
+    #[test]
+    fn positive_ttl_override_does_not_affect_negative_retention() {
+        let clock = FakeClock::new(0);
+        let store = DnsStoreMemory::with_config(DnsStoreConfig {
+            clock: clock.clone(),
+            max_entries: 1024,
+        });
+        let questions = make_query_questions("gone.example.com", RecordType::A);
+        let upstream = build_nxdomain_response("gone.example.com", RecordType::A);
+
+        write_upstream_to_cache(
+            &store,
+            &upstream,
+            &questions,
+            ValidationState::Indeterminate,
+            Some(5),
+            None,
+        )
+        .unwrap();
+
+        // Well past the positive override (5s) but before DEFAULT_NEGATIVE_TTL (60s).
+        clock.set(5_000);
+        assert!(
+            matches!(
+                store.lookup("gone.example.com", RecordType::A),
+                LookupResult::Nxdomain { .. }
+            ),
+            "NXDOMAIN must not be affected by the positive TTL override"
+        );
+    }
+
+    // negative_ttl_override is set to 5s; positive responses must still use
+    // the record TTL (300s) because the overrides are independent.
+    #[test]
+    fn negative_ttl_override_does_not_affect_positive_retention() {
+        let clock = FakeClock::new(0);
+        let store = DnsStoreMemory::with_config(DnsStoreConfig {
+            clock: clock.clone(),
+            max_entries: 1024,
+        });
+        let questions = make_query_questions("example.com", RecordType::A);
+        // Record TTL in the wire is 300s.
+        let upstream = build_positive_response("example.com", RecordType::A, &[1, 2, 3, 4]);
+
+        write_upstream_to_cache(
+            &store,
+            &upstream,
+            &questions,
+            ValidationState::Indeterminate,
+            None,
+            Some(5),
+        )
+        .unwrap();
+
+        // Well past the negative override (5s) but before the record TTL (300s).
+        clock.set(5_000);
+        assert!(
+            matches!(
+                store.lookup("example.com", RecordType::A),
+                LookupResult::RawWire { .. }
+            ),
+            "positive entry must not be affected by the negative TTL override"
+        );
+    }
+}

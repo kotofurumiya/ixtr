@@ -1,0 +1,913 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+
+use crate::dns::dns_message::{
+    DnsHeader, DnsMessage, DnsQuestion, DnsResourceRecord, Domain, RecordClass, RecordType,
+    ResponseCode,
+};
+
+use super::Resolve;
+use super::inflight::{CoalesceKey, CoalesceRole, InflightTracker};
+use super::root_hints::{RootHintStore, store_with_addrs};
+use super::transport::DnsTransport;
+
+const DEFAULT_MAX_HOPS: u8 = 16;
+
+/// Errors produced during iterative DNS resolution.
+#[derive(Debug, thiserror::Error)]
+pub enum IterativeResolverError {
+    #[error("max hops exceeded")]
+    MaxHopsExceeded,
+    #[error("no reachable name servers")]
+    NoNameservers,
+    #[error("all name servers failed: {0}")]
+    AllFailed(std::io::Error),
+    #[error("coalesced upstream failed")]
+    Coalesced,
+}
+
+/// Resolves DNS queries via iterative name server traversal starting from root hints.
+///
+/// Unlike `ForwardingResolver`, which delegates resolution to an upstream recursive
+/// resolver (e.g. 8.8.8.8), this resolver follows NS delegations itself: it starts
+/// with root hints and walks the delegation chain until an authoritative answer is
+/// obtained. This eliminates the dependency on an external recursive resolver and
+/// reduces exposure to cache poisoning through that resolver.
+///
+/// Concurrent identical queries are coalesced so that only one iterative traversal
+/// is performed per (name, qtype) key at any given time.
+///
+/// The resolver does not manage root hint loading or priming; that is the caller's
+/// responsibility. Pass a pre-loaded [`RootHintStore`] to `new`.
+pub struct IterativeResolver {
+    roots: Arc<RootHintStore>,
+    transport: DnsTransport,
+    inflight: Arc<InflightTracker>,
+    max_hops: u8,
+    /// Pins specific NS names to fixed addresses.
+    ///
+    /// When non-empty, a matching entry takes priority over in-bailiwick glue
+    /// and out-of-bailiwick recursive resolution. Empty in production.
+    ns_addrs: HashMap<String, SocketAddr>,
+}
+
+impl IterativeResolver {
+    /// Creates a resolver with an empty root hint store.
+    ///
+    /// Call `with_roots` to inject a pre-loaded [`RootHintStore`] before use.
+    /// `pool_size_per_thread` controls the UDP socket pool depth per thread.
+    pub fn new(pool_size_per_thread: usize) -> Self {
+        Self {
+            roots: Arc::new(RootHintStore::new()),
+            transport: DnsTransport::new(pool_size_per_thread),
+            inflight: Arc::new(InflightTracker::new()),
+            max_hops: DEFAULT_MAX_HOPS,
+            ns_addrs: HashMap::new(),
+        }
+    }
+
+    /// Sets the root hint store used as the starting point for iteration.
+    ///
+    /// The store must be populated (via `RootHintStore::load`) before the resolver
+    /// processes queries.
+    pub fn with_roots(self, roots: Arc<RootHintStore>) -> Self {
+        Self { roots, ..self }
+    }
+
+    /// Overrides the root hints used as the starting point for iteration.
+    ///
+    /// Intended for tests that inject a local authoritative server in place of
+    /// the real root name servers.
+    pub fn with_root_hints(self, hints: Vec<SocketAddr>) -> Self {
+        Self {
+            roots: Arc::new(store_with_addrs(hints)),
+            ..self
+        }
+    }
+
+    /// Pins each NS name to a fixed address, bypassing glue records and recursive resolution.
+    ///
+    /// When the resolver encounters a matching NS name in a referral, it uses the
+    /// supplied address directly. Intended for tests that inject ephemeral-port
+    /// nameservers in place of real ones. Empty by default; has no effect in production.
+    pub fn with_ns_addrs(
+        self,
+        addrs: impl IntoIterator<Item = (impl Into<String>, SocketAddr)>,
+    ) -> Self {
+        Self {
+            ns_addrs: addrs.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            ..self
+        }
+    }
+
+    /// Entry point for resolving a query wire message, with thundering-herd coalescing.
+    async fn forward_inner(&self, request: &[u8]) -> Result<Vec<u8>, IterativeResolverError> {
+        let Some(key) = CoalesceKey::from_wire(request) else {
+            return self.resolve_from_root(request).await;
+        };
+
+        match self.inflight.register(key.clone()) {
+            CoalesceRole::Leader => {
+                let result = self.resolve_from_root(request).await;
+                let shared = result.as_ref().ok().map(|v| Arc::new(v.clone()));
+                self.inflight.complete(&key, shared);
+                result
+            }
+            CoalesceRole::Follower(mut rx) => match rx.recv().await {
+                // The shared response carries the leader's TXID; patch it to this
+                // follower's own request so the client can correlate the response.
+                Ok(Some(resp)) => {
+                    if request.len() < 2 || resp.len() < 2 {
+                        return Err(IterativeResolverError::NoNameservers);
+                    }
+                    let mut patched = (*resp).clone();
+                    patched[0] = request[0];
+                    patched[1] = request[1];
+                    Ok(patched)
+                }
+                _ => Err(IterativeResolverError::Coalesced),
+            },
+        }
+    }
+
+    /// Extracts qname and qtype from the wire request, then begins iteration from root.
+    async fn resolve_from_root(&self, request: &[u8]) -> Result<Vec<u8>, IterativeResolverError> {
+        let Some(key) = CoalesceKey::from_wire(request) else {
+            return Err(IterativeResolverError::NoNameservers);
+        };
+        let qtype = RecordType::from_u16(key.qtype);
+        self.resolve_iteratively(&key.name, qtype, request, self.max_hops)
+            .await
+    }
+
+    /// Iteratively resolves `qname`/`qtype` by walking NS delegations from root.
+    ///
+    /// `orig_request` is the original client wire message; its TXID is preserved
+    /// in the final response so the caller can match it.
+    ///
+    /// Returns a boxed future to allow recursion (CNAME following and NS address lookups
+    /// both call back into this method, which async fn cannot support without boxing).
+    fn resolve_iteratively<'a>(
+        &'a self,
+        qname: &'a str,
+        qtype: RecordType,
+        orig_request: &'a [u8],
+        hops: u8,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, IterativeResolverError>> + Send + 'a>> {
+        Box::pin(self.resolve_iteratively_inner(qname, qtype, orig_request, hops))
+    }
+
+    async fn resolve_iteratively_inner(
+        &self,
+        qname: &str,
+        qtype: RecordType,
+        orig_request: &[u8],
+        hops: u8,
+    ) -> Result<Vec<u8>, IterativeResolverError> {
+        if hops == 0 {
+            return Err(IterativeResolverError::MaxHopsExceeded);
+        }
+
+        let query = match build_iterative_query(qname, qtype) {
+            Some(q) => q,
+            None => return Err(IterativeResolverError::NoNameservers),
+        };
+
+        let mut nameservers: Vec<SocketAddr> = self.roots.addrs();
+        let mut hops_left = hops;
+        // True only while `nameservers` still holds the root hints, i.e. for the
+        // response to the very first query of this call. Used to grant root
+        // referrals the TLD-bootstrap glue exception below.
+        let mut querying_root = true;
+
+        loop {
+            if hops_left == 0 {
+                return Err(IterativeResolverError::MaxHopsExceeded);
+            }
+            hops_left -= 1;
+
+            // Query each name server in order, stopping at the first success.
+            let raw = self.query_any(&query, &nameservers).await?;
+
+            let msg = match DnsMessage::from_bytes(&raw) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+
+            match classify(&msg, qtype) {
+                Classification::Answer => {
+                    // Restore the original client TXID before returning.
+                    return restore_client_txid(raw, orig_request);
+                }
+                Classification::Nxdomain => {
+                    return restore_client_txid(raw, orig_request);
+                }
+                Classification::Cname(target) => {
+                    // Collect CNAME records before recursing; msg is consumed by this arm.
+                    let cname_records: Vec<DnsResourceRecord> = msg
+                        .answers
+                        .iter()
+                        .filter(|rr| rr.record_type == RecordType::CNAME)
+                        .cloned()
+                        .collect();
+
+                    let target_wire = self
+                        .resolve_iteratively(&target, qtype, orig_request, hops_left)
+                        .await?;
+
+                    // Synthesize combined response; fall back to raw target wire on parse failure.
+                    return Ok(synthesize_cname_response(
+                        qname,
+                        qtype,
+                        cname_records,
+                        &target_wire,
+                        orig_request,
+                    )
+                    .unwrap_or(target_wire));
+                }
+                Classification::Referral(delegated_zone) => {
+                    // Extract NS names from the authority section, using compression-aware parsing.
+                    let ns_names = msg.authority_ns_names(&raw);
+                    if ns_names.is_empty() {
+                        return Err(IterativeResolverError::NoNameservers);
+                    }
+
+                    // Each NS name is resolved to addresses independently; the loop only
+                    // aggregates the results.
+                    let mut next: Vec<SocketAddr> = Vec::new();
+                    for ns_name in &ns_names {
+                        next.extend(
+                            self.resolve_one_ns(
+                                ns_name,
+                                &msg,
+                                &delegated_zone,
+                                querying_root,
+                                hops_left,
+                            )
+                            .await,
+                        );
+                    }
+
+                    if next.is_empty() {
+                        return Err(IterativeResolverError::NoNameservers);
+                    }
+                    nameservers = next;
+                    querying_root = false;
+                }
+                Classification::Error => {
+                    // Non-actionable response; try the next name server on the next iteration.
+                    // If nameservers is exhausted this will keep failing; caller handles that.
+                    continue;
+                }
+            }
+        }
+    }
+
+    /// Decides how to reach `ns_name`, one of a static override, trusted glue, or
+    /// recursive resolution of the NS name itself.
+    ///
+    /// This is the per-NS counterpart to the delegation-following loop in
+    /// `resolve_iteratively_inner`: that loop only walks the chain of referrals,
+    /// while this method makes the independent decision of how to obtain a single
+    /// NS name's addresses. Returns addresses in priority order; empty when none
+    /// could be resolved (a failing NS never blocks its siblings).
+    async fn resolve_one_ns(
+        &self,
+        ns_name: &str,
+        referral: &DnsMessage,
+        delegated_zone: &str,
+        querying_root: bool,
+        hops_left: u8,
+    ) -> Vec<SocketAddr> {
+        // Static overrides take priority: used in tests to direct queries to
+        // ephemeral-port nameservers without needing glue.
+        if let Some(&addr) = self.ns_addrs.get(ns_name) {
+            return vec![addr];
+        }
+        if trusts_glue(ns_name, delegated_zone, querying_root) {
+            let glue = referral.glue_for_ns(ns_name);
+            if !glue.is_empty() {
+                return glue;
+            }
+        }
+        // Out-of-bailiwick or no glue: resolve the NS name iteratively.
+        // Use hops_left - 1 to account for this meta-query.
+        if hops_left == 0 {
+            return Vec::new();
+        }
+        self.resolve_ns_addrs(ns_name, hops_left - 1).await
+    }
+
+    /// Resolves A/AAAA addresses for a name server name via iterative resolution.
+    ///
+    /// Returns the collected addresses as `SocketAddr` with port 53.
+    /// Errors are silently swallowed so that one failing NS never blocks others.
+    async fn resolve_ns_addrs(&self, ns_name: &str, hops: u8) -> Vec<SocketAddr> {
+        if hops == 0 {
+            return Vec::new();
+        }
+        let Some(a_query) = build_iterative_query(ns_name, RecordType::A) else {
+            return Vec::new();
+        };
+        let Ok(raw) = self
+            .resolve_from_wire(ns_name, RecordType::A, &a_query, hops)
+            .await
+        else {
+            return Vec::new();
+        };
+        let Ok(msg) = DnsMessage::from_bytes(&raw) else {
+            return Vec::new();
+        };
+
+        let mut addrs: Vec<SocketAddr> = msg
+            .answers
+            .iter()
+            .filter(|rr| rr.record_type == RecordType::A && rr.rdata.len() == 4)
+            .map(|rr| {
+                let ip = Ipv4Addr::new(rr.rdata[0], rr.rdata[1], rr.rdata[2], rr.rdata[3]);
+                SocketAddr::new(IpAddr::V4(ip), 53)
+            })
+            .collect();
+
+        // Also try AAAA if we got no A records.
+        if addrs.is_empty()
+            && let Some(aaaa_query) = build_iterative_query(ns_name, RecordType::AAAA)
+            && let Ok(raw6) = self
+                .resolve_from_wire(ns_name, RecordType::AAAA, &aaaa_query, hops)
+                .await
+            && let Ok(msg6) = DnsMessage::from_bytes(&raw6)
+        {
+            addrs.extend(
+                msg6.answers
+                    .iter()
+                    .filter(|rr| rr.record_type == RecordType::AAAA && rr.rdata.len() == 16)
+                    .map(|rr| {
+                        let octets: [u8; 16] = rr.rdata[..16].try_into().unwrap();
+                        SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), 53)
+                    }),
+            );
+        }
+
+        addrs
+    }
+
+    /// Runs `resolve_iteratively` from root for a given query wire message.
+    async fn resolve_from_wire(
+        &self,
+        qname: &str,
+        qtype: RecordType,
+        query: &[u8],
+        hops: u8,
+    ) -> Result<Vec<u8>, IterativeResolverError> {
+        // We pass `query` as both the query and orig_request since we don't need
+        // TXID preservation for internal NS address lookups.
+        self.resolve_iteratively(qname, qtype, query, hops).await
+    }
+
+    /// Sends `query` to each server in `nameservers` in order and returns the first success.
+    async fn query_any(
+        &self,
+        query: &[u8],
+        nameservers: &[SocketAddr],
+    ) -> Result<Vec<u8>, IterativeResolverError> {
+        let mut last_err = None;
+        for &ns in nameservers {
+            match self.transport.exchange(query, ns).await {
+                Ok(resp) => return Ok(resp),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(IterativeResolverError::AllFailed(last_err.unwrap_or_else(
+            || std::io::Error::other("no name servers to query"),
+        )))
+    }
+}
+
+impl Resolve for IterativeResolver {
+    async fn forward(&self, request: &[u8]) -> super::ResolveResult {
+        self.forward_inner(request)
+            .await
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+    }
+}
+
+enum Classification {
+    /// Answer section contains matching RRs; return to caller.
+    Answer,
+    /// RCODE=NXDOMAIN; return to caller.
+    Nxdomain,
+    /// Answer contains a CNAME; carry the chain target name.
+    Cname(String),
+    /// Authority section contains NS records; carry the delegated zone name.
+    Referral(String),
+    /// Unusable response; skip this name server.
+    Error,
+}
+
+fn classify(msg: &DnsMessage, qtype: RecordType) -> Classification {
+    match msg.header.response_code {
+        ResponseCode::NameError => return Classification::Nxdomain,
+        ResponseCode::NoError => {}
+        _ => return Classification::Error,
+    }
+
+    // A direct answer: answer section has an RR of the requested type.
+    if msg
+        .answers
+        .iter()
+        .any(|rr| rr.record_type == qtype && qtype != RecordType::CNAME)
+    {
+        return Classification::Answer;
+    }
+
+    // CNAME in answer section when qtype is not CNAME: follow the chain.
+    if qtype != RecordType::CNAME
+        && let Some(cname_rr) = msg
+            .answers
+            .iter()
+            .find(|rr| rr.record_type == RecordType::CNAME)
+        && let Some(target) = Domain::from_uncompressed_wire(&cname_rr.rdata)
+    {
+        // Strip root label normalisation that converts "" to ".".
+        let clean = if target == "." { String::new() } else { target };
+        if !clean.is_empty() {
+            return Classification::Cname(clean);
+        }
+    }
+
+    // CNAME qtype with a direct answer.
+    if qtype == RecordType::CNAME
+        && msg
+            .answers
+            .iter()
+            .any(|rr| rr.record_type == RecordType::CNAME)
+    {
+        return Classification::Answer;
+    }
+
+    // Referral: authority section has NS records, no answer.
+    if let Some(ns_rr) = msg
+        .authority
+        .iter()
+        .find(|rr| rr.record_type == RecordType::NS)
+    {
+        let zone = ns_rr.name.to_string();
+        return Classification::Referral(zone);
+    }
+
+    // NODATA: RCODE=NoError, no answers, no NS referral, authoritative negative
+    // for this (name, qtype) pair (RFC 2308 §2.2). Treat as a definitive answer
+    // so the empty NoError response is propagated to the client.
+    Classification::Answer
+}
+
+/// Builds a minimal DNS query with RD=0 (iterative) and DO=1 (DNSSEC OK via EDNS0).
+///
+/// Returns `None` only if the domain name is too long to encode.
+pub(crate) fn build_iterative_query(qname: &str, qtype: RecordType) -> Option<Vec<u8>> {
+    let domain = Domain::new(qname);
+    if domain.wire_len() > 255 {
+        return None;
+    }
+
+    let txid: [u8; 2] = rand::random();
+    let mut buf = Vec::with_capacity(512);
+
+    // Header: ID, flags (RD=0, all others 0), counts.
+    buf.extend_from_slice(&txid);
+    buf.extend_from_slice(&[0x00, 0x00]); // flags: RD=0
+    buf.extend_from_slice(&[0x00, 0x01]); // QDCOUNT=1
+    buf.extend_from_slice(&[0x00, 0x00]); // ANCOUNT=0
+    buf.extend_from_slice(&[0x00, 0x00]); // NSCOUNT=0
+    buf.extend_from_slice(&[0x00, 0x01]); // ARCOUNT=1 (EDNS OPT)
+
+    // Question section.
+    domain.write_qname_to(&mut buf);
+    buf.extend_from_slice(&qtype.to_bytes());
+    buf.extend_from_slice(&[0x00, 0x01]); // QCLASS=IN
+
+    // OPT RR for EDNS0 with DO=1.
+    // NAME=root (0x00), TYPE=41, CLASS=4096 (UDP payload size),
+    // TTL: upper 16 bits are extended RCODE (0), lower 16 bits are flags (DO=1 is bit 15 of low word).
+    // DO bit lives in the upper byte of the low 16 bits of the TTL field.
+    // TTL wire layout: [extended-rcode(1)][version(1)][flags-high(1)][flags-low(1)]
+    // DO=1 means flags-high bit 7 = 1 → byte value 0x80.
+    buf.push(0x00); // root NAME
+    buf.extend_from_slice(&[0x00, 0x29]); // TYPE=OPT (41)
+    buf.extend_from_slice(&[0x10, 0x00]); // CLASS=4096
+    buf.extend_from_slice(&[0x00, 0x00, 0x80, 0x00]); // TTL with DO=1
+    buf.extend_from_slice(&[0x00, 0x00]); // RDLENGTH=0
+
+    Some(buf)
+}
+
+/// Returns true iff `ns_name` is within (or equal to) `delegated_zone`.
+///
+/// This is the strict in-bailiwick check required to safely use additional
+/// section records as glue. Accepting out-of-bailiwick records as glue would
+/// allow a malicious authoritative server to inject poison A records for
+/// unrelated domains into the resolver's lookup path.
+///
+/// Examples:
+///   `ns1.example.com` in `example.com` → true  (in-bailiwick)
+///   `ns1.example.com` in `com`         → true  (subdomain of delegated zone)
+///   `ns1.other.com`   in `example.com` → false (out-of-bailiwick)
+///   `any`             in `.`           → true  (root contains everything)
+pub(crate) fn is_in_bailiwick(ns_name: &str, delegated_zone: &str) -> bool {
+    let ns = ns_name.to_lowercase();
+    let zone = delegated_zone.to_lowercase();
+    // Root zone contains every name.
+    if zone == "." || zone.is_empty() {
+        return true;
+    }
+    ns == zone || ns.ends_with(&format!(".{zone}"))
+}
+
+/// Whether glue for `ns_name` in a referral to `delegated_zone` may be trusted.
+///
+/// Glue is trusted when the NS name is in-bailiwick, which rules out a
+/// compromised or malicious zone injecting a poisoned address for some
+/// unrelated sibling name via its additional section.
+///
+/// `querying_root` is the one documented exception: the real root's referral
+/// to a TLD (e.g. "com") legitimately carries glue for that TLD's own
+/// nameservers (e.g. `l.gtld-servers.net`, out-of-bailiwick under "net").
+/// That glue is not optional in practice: resolving those names iteratively
+/// instead means walking back through "net" to a delegation for
+/// "gtld-servers.net" whose own servers (under nstld.com) circle back
+/// through "com", which never converges. Every iterative resolver relies on
+/// root-supplied glue to bootstrap the TLD infrastructure, since the root is
+/// already the trust anchor for everything below it.
+pub(crate) fn trusts_glue(ns_name: &str, delegated_zone: &str, querying_root: bool) -> bool {
+    querying_root || is_in_bailiwick(ns_name, delegated_zone)
+}
+
+/// Overwrites the TXID in `response` with the one from `orig_request`.
+///
+/// All iterative queries use random TXIDs internally; this restores the original
+/// client TXID before returning so the client can correlate the response.
+fn restore_client_txid(
+    mut response: Vec<u8>,
+    orig_request: &[u8],
+) -> Result<Vec<u8>, IterativeResolverError> {
+    if orig_request.len() < 2 || response.len() < 2 {
+        return Err(IterativeResolverError::NoNameservers);
+    }
+    response[0] = orig_request[0];
+    response[1] = orig_request[1];
+    Ok(response)
+}
+
+/// Builds a combined response with CNAME chain records prepended to the target's answers.
+///
+/// The synthesized message has question=qname/qtype (the original client question),
+/// authority and additional sections are cleared. Returns None if target_wire cannot
+/// be parsed, so the caller can fall back to returning the raw target response.
+///
+/// Multi-hop chains are handled naturally: if the recursive call already synthesized
+/// inner hops, target_msg.answers already contains [CNAME alias->target, A ...], and
+/// this function prepends the current hop's CNAME to produce a complete chain.
+fn synthesize_cname_response(
+    qname: &str,
+    qtype: RecordType,
+    cname_records: Vec<DnsResourceRecord>,
+    target_wire: &[u8],
+    orig_request: &[u8],
+) -> Option<Vec<u8>> {
+    let target_msg = DnsMessage::from_bytes(target_wire).ok()?;
+
+    let mut answers = cname_records;
+    answers.extend(target_msg.answers);
+
+    let qname_domain = Domain::new(qname);
+    let question = DnsQuestion {
+        size: qname_domain.wire_len() + 4,
+        name: qname_domain,
+        record_type: qtype,
+        record_class: RecordClass::IN,
+    };
+
+    let mut header = DnsHeader::new();
+    header.query_response = true;
+    header.response_code = target_msg.header.response_code;
+    header.question_count = 1;
+    header.answer_count = answers.len() as u16;
+
+    let synthesized = DnsMessage {
+        header,
+        questions: vec![question],
+        answers,
+        authority: vec![],
+        additional: vec![],
+    };
+
+    restore_client_txid(synthesized.to_bytes(), orig_request).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use super::*;
+    use crate::dns::dns_message::{
+        DnsHeader, DnsMessage, DnsResourceRecord, Domain, RecordClass, RecordType, ResponseCode,
+    };
+
+    // Serialize a DnsMessage into wire bytes.
+    fn wire(msg: &DnsMessage) -> Vec<u8> {
+        msg.to_bytes()
+    }
+
+    // Build a DnsMessage with the given fields.
+    fn make_msg(
+        rcode: ResponseCode,
+        answers: Vec<DnsResourceRecord>,
+        authority: Vec<DnsResourceRecord>,
+        additional: Vec<DnsResourceRecord>,
+    ) -> DnsMessage {
+        let mut h = DnsHeader::new();
+        h.query_response = true;
+        h.response_code = rcode;
+        h.answer_count = answers.len() as u16;
+        h.authority_count = authority.len() as u16;
+        h.additional_count = additional.len() as u16;
+        DnsMessage {
+            header: h,
+            questions: vec![],
+            answers,
+            authority,
+            additional,
+        }
+    }
+
+    fn a_rr(name: &str, ip: [u8; 4]) -> DnsResourceRecord {
+        DnsResourceRecord::new(
+            Domain::new(name),
+            RecordType::A,
+            RecordClass::IN,
+            300,
+            ip.to_vec(),
+        )
+    }
+
+    fn ns_rr(zone: &str, ns_name: &str) -> DnsResourceRecord {
+        // NS RDATA: uncompressed wire encoding of ns_name.
+        let rdata = Domain::new(ns_name).to_qname_full();
+        DnsResourceRecord::new(
+            Domain::new(zone),
+            RecordType::NS,
+            RecordClass::IN,
+            3600,
+            rdata,
+        )
+    }
+
+    fn cname_rr(name: &str, target: &str) -> DnsResourceRecord {
+        let rdata = Domain::new(target).to_qname_full();
+        DnsResourceRecord::new(
+            Domain::new(name),
+            RecordType::CNAME,
+            RecordClass::IN,
+            300,
+            rdata,
+        )
+    }
+
+    #[test]
+    fn build_iterative_query_sets_rd0() {
+        let q = build_iterative_query("example.com", RecordType::A).unwrap();
+        // byte 2 = flags high byte: QR=0 Opcode=0 AA=0 TC=0 RD=0 RA=0 ...
+        // RD is bit 0 of byte 2 (0-indexed from MSB).
+        assert_eq!(q[2] & 0x01, 0, "RD bit must be 0 for iterative queries");
+    }
+
+    #[test]
+    fn build_iterative_query_sets_do1() {
+        let q = build_iterative_query("example.com", RecordType::A).unwrap();
+        // OPT RR starts after: 12 (header) + question_wire_len + 1 (root NAME) + 8 (TYPE+CLASS+TTL-3bytes)
+        // Find OPT by scanning for TYPE=41 (0x0029).
+        let opt_type_pos = q.windows(2).position(|w| w == [0x00, 0x29]);
+        assert!(opt_type_pos.is_some(), "OPT RR not found");
+        // TTL of OPT: 4 bytes starting at opt_type_pos + 4 (skip TYPE + CLASS).
+        let ttl_start = opt_type_pos.unwrap() + 4;
+        assert!(ttl_start + 4 <= q.len(), "message too short for OPT TTL");
+        // DO bit is bit 15 of the lower 16 bits of TTL, which is byte ttl_start+2 bit 7.
+        assert_ne!(
+            q[ttl_start + 2] & 0x80,
+            0,
+            "DO bit must be set in OPT TTL flags"
+        );
+    }
+
+    #[test]
+    fn build_iterative_query_arcount_is_one() {
+        let q = build_iterative_query("example.com", RecordType::A).unwrap();
+        let arcount = u16::from_be_bytes([q[10], q[11]]);
+        assert_eq!(arcount, 1, "ARCOUNT must be 1 for the EDNS OPT record");
+    }
+
+    #[test]
+    fn authority_ns_names_uncompressed() {
+        let msg = make_msg(
+            ResponseCode::NoError,
+            vec![],
+            vec![ns_rr("example.com", "ns1.example.com")],
+            vec![],
+        );
+        let raw = wire(&msg);
+        let names = msg.authority_ns_names(&raw);
+        assert_eq!(names, vec!["ns1.example.com"]);
+    }
+
+    #[test]
+    fn authority_ns_names_multiple() {
+        let msg = make_msg(
+            ResponseCode::NoError,
+            vec![],
+            vec![
+                ns_rr("example.com", "ns1.example.com"),
+                ns_rr("example.com", "ns2.example.com"),
+            ],
+            vec![],
+        );
+        let raw = wire(&msg);
+        let names = msg.authority_ns_names(&raw);
+        assert_eq!(names, vec!["ns1.example.com", "ns2.example.com"]);
+    }
+
+    #[test]
+    fn glue_for_ns_returns_ipv4_addrs() {
+        let ns_ip = [192u8, 0, 2, 1];
+        let msg = make_msg(
+            ResponseCode::NoError,
+            vec![],
+            vec![ns_rr("example.com", "ns1.example.com")],
+            vec![a_rr("ns1.example.com", ns_ip)],
+        );
+        let addrs = msg.glue_for_ns("ns1.example.com");
+        assert_eq!(addrs.len(), 1);
+        assert_eq!(
+            addrs[0],
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 53)
+        );
+    }
+
+    #[test]
+    fn glue_for_ns_ignores_non_matching_names() {
+        let msg = make_msg(
+            ResponseCode::NoError,
+            vec![],
+            vec![ns_rr("example.com", "ns1.example.com")],
+            // This is for a different name; must not be returned.
+            vec![a_rr("ns2.example.com", [10, 0, 0, 1])],
+        );
+        let addrs = msg.glue_for_ns("ns1.example.com");
+        assert!(addrs.is_empty());
+    }
+
+    #[test]
+    fn in_bailiwick_subdomain() {
+        assert!(is_in_bailiwick("ns1.example.com", "example.com"));
+    }
+
+    #[test]
+    fn in_bailiwick_exact_match() {
+        assert!(is_in_bailiwick("example.com", "example.com"));
+    }
+
+    #[test]
+    fn in_bailiwick_root_contains_all() {
+        assert!(is_in_bailiwick("ns1.other.com", "."));
+    }
+
+    #[test]
+    fn out_of_bailiwick_sibling() {
+        assert!(!is_in_bailiwick("ns1.other.com", "example.com"));
+    }
+
+    #[test]
+    fn out_of_bailiwick_parent_prefix_not_suffix() {
+        // "evilexample.com" must not match "example.com".
+        assert!(!is_in_bailiwick("evilexample.com", "example.com"));
+    }
+
+    #[test]
+    fn classify_answer_when_matching_rr_in_answer() {
+        let msg = make_msg(
+            ResponseCode::NoError,
+            vec![a_rr("example.com", [1, 2, 3, 4])],
+            vec![],
+            vec![],
+        );
+        assert!(matches!(
+            classify(&msg, RecordType::A),
+            Classification::Answer
+        ));
+    }
+
+    #[test]
+    fn classify_nxdomain() {
+        let msg = make_msg(ResponseCode::NameError, vec![], vec![], vec![]);
+        assert!(matches!(
+            classify(&msg, RecordType::A),
+            Classification::Nxdomain
+        ));
+    }
+
+    #[test]
+    fn classify_cname_when_cname_in_answer_and_qtype_is_a() {
+        let msg = make_msg(
+            ResponseCode::NoError,
+            vec![cname_rr("www.example.com", "example.com")],
+            vec![],
+            vec![],
+        );
+        assert!(
+            matches!(classify(&msg, RecordType::A), Classification::Cname(t) if t == "example.com")
+        );
+    }
+
+    #[test]
+    fn classify_referral_when_ns_in_authority() {
+        let msg = make_msg(
+            ResponseCode::NoError,
+            vec![],
+            vec![ns_rr("example.com", "ns1.example.com")],
+            vec![],
+        );
+        assert!(
+            matches!(classify(&msg, RecordType::A), Classification::Referral(z) if z == "example.com")
+        );
+    }
+
+    #[test]
+    fn classify_error_on_servfail() {
+        let msg = make_msg(ResponseCode::ServerFailure, vec![], vec![], vec![]);
+        assert!(matches!(
+            classify(&msg, RecordType::A),
+            Classification::Error
+        ));
+    }
+
+    #[test]
+    fn glue_out_of_bailiwick_is_ignored_below_root() {
+        // A referral from "example.com" to "ns1.other.com" (out-of-bailiwick).
+        // The additional section contains a poisoned A record for "ns1.other.com".
+        // Below the root, is_in_bailiwick must return false, so this glue must
+        // never be used: only the root's own referrals get the TLD-bootstrap
+        // exception (see `querying_root` in resolve_iteratively_inner).
+        let delegated_zone = "example.com";
+        let ns_name = "ns1.other.com";
+
+        assert!(
+            !is_in_bailiwick(ns_name, delegated_zone),
+            "ns1.other.com must be out-of-bailiwick for example.com"
+        );
+
+        // Even if extract_glue were called, name matching must prevent confusion.
+        let msg = make_msg(
+            ResponseCode::NoError,
+            vec![],
+            vec![ns_rr("example.com", ns_name)],
+            vec![a_rr(ns_name, [10, 0, 0, 99])],
+        );
+        // Even without the bailiwick guard, glue_for_ns would find the address by name.
+        // This confirms that is_in_bailiwick is the security boundary, not glue_for_ns.
+        let poison_addrs = msg.glue_for_ns(ns_name);
+        assert!(
+            !poison_addrs.is_empty(),
+            "poison glue is present in additional"
+        );
+    }
+
+    #[test]
+    fn trusts_glue_rejects_out_of_bailiwick_below_root() {
+        // A non-root referral (e.g. "example.com" delegating to a sibling
+        // domain's NS) must not trust out-of-bailiwick glue.
+        assert!(!trusts_glue("ns1.other.com", "example.com", false));
+    }
+
+    #[test]
+    fn trusts_glue_accepts_in_bailiwick_below_root() {
+        assert!(trusts_glue("ns1.example.com", "example.com", false));
+    }
+
+    #[test]
+    fn trusts_glue_accepts_out_of_bailiwick_from_root() {
+        // The root's referral to "com" legitimately carries glue for
+        // l.gtld-servers.net, which lives under "net". This is the
+        // TLD-bootstrap exception: trusted only because it came from root.
+        assert!(trusts_glue("l.gtld-servers.net", "com", true));
+    }
+
+    #[test]
+    fn restore_client_txid_copies_request_txid_into_response() {
+        let request = vec![0xAB, 0xCD, 0x00, 0x00];
+        let response = vec![0x00, 0x00, 0x81, 0x80];
+        let patched = restore_client_txid(response, &request).unwrap();
+        assert_eq!(&patched[0..2], &[0xAB, 0xCD]);
+    }
+}

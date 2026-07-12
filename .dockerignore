@@ -1,0 +1,9 @@
+target
+.git
+.github
+.vscode
+.idea
+.claude
+.codex
+docs
+*.md

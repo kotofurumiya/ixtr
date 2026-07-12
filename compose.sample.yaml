@@ -1,0 +1,66 @@
+# Sample compose file. Copy to compose.yaml and adjust before use.
+services:
+  serve:
+    profiles: ["serve"]
+    build: .
+    command: ["serve"]
+    ports:
+      - "53:53/udp"
+      - "53:53/tcp"
+      - "8853:8853"
+    environment:
+      IXTR_LOG_LEVEL: info  # debug | info | warn | error
+
+      # DNS query processing
+      # IXTR_DNS_ENABLE_ANY_QUERY: "false"  # RFC 8482 deprecated QTYPE=ANY; raises amplification risk
+
+      # UDP transport
+      IXTR_DNS_BIND_HOST: "0.0.0.0"
+      IXTR_DNS_BIND_PORT: "53"
+      # IXTR_DNS_MAX_THREADS: "4"          # worker threads for DNS listeners
+      # IXTR_UDP_CONCURRENT_MAX: "4096"    # max in-flight UDP queries
+      # IXTR_UDP_READ_TIMEOUT_MS: "500"    # UDP read timeout
+      # IXTR_UDP_SEND_WORKERS: "2"         # auto = (threads / 2).max(1)
+      # IXTR_DNS_RATE_LIMIT_IP_RPS: "100"  # queries/sec per source IP; 0 = unlimited
+
+      # TCP transport (shares bind host/port with UDP)
+      # IXTR_TCP_READ_TIMEOUT_MS: "500"     # TCP read timeout
+      # IXTR_TCP_CONNECTIONS_MAX: "1000"    # max concurrent connections
+      # IXTR_TCP_MESSAGE_BYTES_MAX: "4096"  # max message size
+
+      # Upstream resolver
+      # IXTR_RESOLVER_MODE: "off"                      # off | forwarding | iterative
+      # IXTR_RESOLVER_UPSTREAMS: "8.8.8.8,1.1.1.1:53"  # comma-separated, forwarding mode only
+      # IXTR_RESOLVER_SOCKET_POOL_PER_THREAD: "8"      # upstream sockets per thread
+      # IXTR_RESOLVER_SOCKET_POOL_MAX: ""              # cap on total upstream sockets; empty = unlimited
+      # IXTR_RESOLVER_ROOT_HINTS_PATH: ""              # zone file path or URL, iterative mode only
+      # IXTR_RESOLVER_CACHE_ENABLE: "true"             # cache upstream responses
+      # IXTR_RESOLVER_CACHE_POSITIVE_TTL_SEC: ""       # override positive cache TTL
+      # IXTR_RESOLVER_CACHE_NEGATIVE_TTL_SEC: ""       # override negative cache TTL
+      # IXTR_DNSSEC_VALIDATE: "true"                   # validate DNSSEC signatures
+
+      # HTTP REST API
+      IXTR_API_ENABLE: "true"
+      IXTR_API_BIND_HOST: "0.0.0.0"
+      IXTR_API_BIND_PORT: "8853"
+      # IXTR_API_KEY: ""  # bearer token; empty disables auth
+
+  service:
+    profiles: ["service"]
+    build: .
+    command: ["service", "register"]
+    # add "--once" to command to register once and exit instead of running as a daemon
+    # run alongside the "serve" profile; "serve" must already be reachable at IXTR_API_URL
+    environment:
+      IXTR_LOG_LEVEL: info  # debug | info | warn | error
+
+      IXTR_API_URL: "http://serve:8853"
+      # IXTR_API_KEY: ""  # must match serve's IXTR_API_KEY
+
+      IXTR_SERVICE_NAME: "sample-service"        # zone-relative name, or "@" for the apex
+      IXTR_SERVICE_ZONE: "internal.example.com"  # domain = "{name}.{zone}"
+      # IXTR_INSTANCE_ID: ""  # auto-generated if unset
+
+      # IXTR_INTERVAL_MS: "30000"   # re-registration interval
+      # IXTR_TTL_SERVER_SECS: "60"  # server-side staleness TTL
+      # IXTR_TTL_CLIENT_SECS: "30"  # DNS TTL returned to resolvers

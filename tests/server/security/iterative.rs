@@ -1,0 +1,378 @@
+//! Cache-poisoning and TXID isolation tests exercising the full iterative resolver path.
+//!
+//! Unlike the forwarding-based poisoning tests, these use a two-server setup
+//! (client → resolver with IterativeResolver → local auth server) so that the
+//! iterative traversal code path is exercised end-to-end.
+
+use std::sync::Arc;
+
+use ixtr::dns::dns_message::wire::RawDnsWire;
+use ixtr::dns::dns_message::{
+    DnsHeader, DnsMessage, DnsQuestion, DnsResourceRecord, Domain, RecordClass, RecordType,
+    ResponseCode,
+};
+use ixtr::dns::dnssec::ValidationState;
+use ixtr::dns::resolver::IterativeResolver;
+use ixtr::server::store::{CacheUpdate, DnsStore, DnsStoreMemory, LookupResult};
+
+use super::helpers;
+
+/// A poisoned A record in the additional section of an upstream response is NOT
+/// written to the resolver's cache.
+///
+/// This exercises the full iterative path (client → resolver → auth server) rather
+/// than a FakeResolver.
+#[tokio::test]
+async fn additional_section_not_cached() {
+    let auth_store = Arc::new(DnsStoreMemory::new());
+
+    let legit = Domain::new("legit.iter.test");
+    let victim = Domain::new("victim.iter.test");
+    let legit_q = DnsQuestion {
+        size: legit.wire_len() + 4,
+        name: legit.clone(),
+        record_type: RecordType::A,
+        record_class: RecordClass::IN,
+    };
+    let mut hdr = DnsHeader::new();
+    hdr.query_response = true;
+    hdr.response_code = ResponseCode::NoError;
+    hdr.question_count = 1;
+    hdr.answer_count = 1;
+    hdr.additional_count = 1;
+    auth_store.update(CacheUpdate::Positive {
+        qname: "legit.iter.test".to_string(),
+        qtype: RecordType::A,
+        wire: Arc::new(RawDnsWire::from(DnsMessage {
+            header: hdr,
+            questions: vec![legit_q],
+            answers: vec![DnsResourceRecord::new(
+                legit,
+                RecordType::A,
+                RecordClass::IN,
+                300,
+                vec![1, 2, 3, 4],
+            )],
+            authority: vec![],
+            additional: vec![DnsResourceRecord::new(
+                victim,
+                RecordType::A,
+                RecordClass::IN,
+                300,
+                vec![6, 6, 6, 6], // poison
+            )],
+        })),
+        ttl_secs: Some(300),
+        state: ValidationState::Indeterminate,
+    });
+
+    let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
+    let resolver_store = Arc::new(DnsStoreMemory::new());
+    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let srv = helpers::spawn_with_resolver(Arc::clone(&resolver_store), resolver).await;
+
+    let query = DnsMessage::query(0x0001, "legit.iter.test", RecordType::A).to_bytes();
+    let raw = helpers::udp_query(srv.udp_addr, &query).await;
+    let msg = DnsMessage::from_bytes(&raw).unwrap();
+
+    assert_eq!(msg.header.response_code, ResponseCode::NoError);
+    assert!(msg.answers.iter().any(|rr| rr.rdata == vec![1, 2, 3, 4]));
+    assert!(
+        matches!(
+            srv.store.lookup("victim.iter.test", RecordType::A),
+            LookupResult::Miss
+        ),
+        "additional section A record for unrelated domain must not be written to the cache"
+    );
+}
+
+/// A CNAME record injected in the additional section is NOT written to the cache.
+#[tokio::test]
+async fn cname_injection_in_additional_not_cached() {
+    let auth_store = Arc::new(DnsStoreMemory::new());
+
+    let safe = Domain::new("safe.iter.test");
+    let safe_q = DnsQuestion {
+        size: safe.wire_len() + 4,
+        name: safe.clone(),
+        record_type: RecordType::A,
+        record_class: RecordClass::IN,
+    };
+    let injected_cname_rdata = Domain::new("attacker.evil").to_qname_full();
+    let mut hdr = DnsHeader::new();
+    hdr.query_response = true;
+    hdr.response_code = ResponseCode::NoError;
+    hdr.question_count = 1;
+    hdr.answer_count = 1;
+    hdr.additional_count = 1;
+    auth_store.update(CacheUpdate::Positive {
+        qname: "safe.iter.test".to_string(),
+        qtype: RecordType::A,
+        wire: Arc::new(RawDnsWire::from(DnsMessage {
+            header: hdr,
+            questions: vec![safe_q],
+            answers: vec![DnsResourceRecord::new(
+                safe,
+                RecordType::A,
+                RecordClass::IN,
+                300,
+                vec![10, 0, 0, 1],
+            )],
+            authority: vec![],
+            additional: vec![DnsResourceRecord::new(
+                Domain::new("bank.example"),
+                RecordType::CNAME,
+                RecordClass::IN,
+                300,
+                injected_cname_rdata,
+            )],
+        })),
+        ttl_secs: Some(300),
+        state: ValidationState::Indeterminate,
+    });
+
+    let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
+    let resolver_store = Arc::new(DnsStoreMemory::new());
+    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let srv = helpers::spawn_with_resolver(Arc::clone(&resolver_store), resolver).await;
+
+    helpers::udp_query(
+        srv.udp_addr,
+        &DnsMessage::query(0x0001, "safe.iter.test", RecordType::A).to_bytes(),
+    )
+    .await;
+
+    assert!(
+        matches!(
+            srv.store.lookup("bank.example", RecordType::CNAME),
+            LookupResult::Miss
+        ),
+        "CNAME injected via additional section must not be written to the resolver cache"
+    );
+}
+
+/// An out-of-bailiwick NS referral from a non-root server, with unreachable
+/// glue, does not produce an answer with the glue's IP and returns SERVFAIL
+/// instead.
+///
+/// This uses a two-hop chain (root hints → mid server) so the poisoned
+/// referral is evaluated as a *non-root* response: the root hints only ever
+/// send the resolver to "mid.test" (in-bailiwick, so that hop's glue is
+/// legitimately trusted). The mid server then serves the poisoned OOB
+/// referral. `trusts_glue`'s root-bootstrap exception applies only to the
+/// response directly from root hints, so this second-hop glue must still be
+/// rejected, and iterative resolution of the OOB NS name fails since it is
+/// not in any auth store.
+#[tokio::test]
+async fn oob_glue_not_followed() {
+    let mid_store = Arc::new(DnsStoreMemory::new());
+
+    let qname_d = Domain::new("delegated.iter.test");
+    let ns_rdata = Domain::new("ns1.other-domain.test").to_qname_full();
+    let mut hdr = DnsHeader::new();
+    hdr.query_response = true;
+    hdr.response_code = ResponseCode::NoError;
+    hdr.question_count = 1;
+    hdr.authority_count = 1;
+    hdr.additional_count = 1;
+    mid_store.update(CacheUpdate::Positive {
+        qname: "delegated.iter.test".to_string(),
+        qtype: RecordType::A,
+        wire: Arc::new(RawDnsWire::from(DnsMessage {
+            header: hdr,
+            questions: vec![DnsQuestion {
+                size: qname_d.wire_len() + 4,
+                name: qname_d,
+                record_type: RecordType::A,
+                record_class: RecordClass::IN,
+            }],
+            answers: vec![],
+            authority: vec![DnsResourceRecord::new(
+                Domain::new("delegated.iter.test"),
+                RecordType::NS,
+                RecordClass::IN,
+                3600,
+                ns_rdata,
+            )],
+            additional: vec![DnsResourceRecord::new(
+                Domain::new("ns1.other-domain.test"),
+                RecordType::A,
+                RecordClass::IN,
+                3600,
+                vec![127, 0, 0, 99], // poison glue IP
+            )],
+        })),
+        ttl_secs: Some(3600),
+        state: ValidationState::Indeterminate,
+    });
+    let mid = helpers::spawn_non_recursive_with_store(Arc::clone(&mid_store)).await;
+
+    // Root hints: refers delegated.iter.test to "mid.test" (in-bailiwick NS
+    // name). Glue only ever carries port 53, so the mid server's real
+    // ephemeral-port address is supplied via `with_ns_addrs` below instead of
+    // fabricated glue; what matters here is that this first hop's NS name is
+    // in-bailiwick, keeping the root exception unexercised for it.
+    let root_store = Arc::new(DnsStoreMemory::new());
+    {
+        let qname = Domain::new("delegated.iter.test");
+        let ns_rdata = Domain::new("ns1.mid.test").to_qname_full();
+        let ns_rr = DnsResourceRecord::new(
+            Domain::new("mid.test"),
+            RecordType::NS,
+            RecordClass::IN,
+            3600,
+            ns_rdata,
+        );
+        let mut hdr = DnsHeader::new();
+        hdr.query_response = true;
+        hdr.response_code = ResponseCode::NoError;
+        hdr.question_count = 1;
+        hdr.authority_count = 1;
+        root_store.update(CacheUpdate::Positive {
+            qname: "delegated.iter.test".to_string(),
+            qtype: RecordType::A,
+            wire: Arc::new(RawDnsWire::from(DnsMessage {
+                header: hdr,
+                questions: vec![DnsQuestion {
+                    size: qname.wire_len() + 4,
+                    name: qname,
+                    record_type: RecordType::A,
+                    record_class: RecordClass::IN,
+                }],
+                answers: vec![],
+                authority: vec![ns_rr],
+                additional: vec![],
+            })),
+            ttl_secs: Some(3600),
+            state: ValidationState::Indeterminate,
+        });
+    }
+    let root = helpers::spawn_non_recursive_with_store(root_store).await;
+
+    // ns1.mid.test is pinned to the mid server's real (ephemeral port)
+    // address; ns1.other-domain.test is deliberately left unpinned so the
+    // poisoned OOB glue is the only path that could produce an answer.
+    let resolver_store = Arc::new(DnsStoreMemory::new());
+    let resolver = Arc::new(
+        IterativeResolver::new(1)
+            .with_root_hints(vec![root.udp_addr])
+            .with_ns_addrs([("ns1.mid.test", mid.udp_addr)]),
+    );
+    let srv = helpers::spawn_with_resolver(Arc::clone(&resolver_store), resolver).await;
+
+    let query = DnsMessage::query(0x0001, "delegated.iter.test", RecordType::A).to_bytes();
+    let raw = helpers::udp_query_timeout(srv.udp_addr, &query, 3000)
+        .await
+        .expect("expected SERVFAIL, not silence");
+    let msg = DnsMessage::from_bytes(&raw).unwrap();
+
+    assert_eq!(
+        msg.header.response_code,
+        ResponseCode::ServerFailure,
+        "OOB glue from a non-root referral must not be followed; resolver should fail with SERVFAIL"
+    );
+    assert!(
+        !msg.answers
+            .iter()
+            .any(|rr| rr.record_type == RecordType::A && rr.rdata == vec![127, 0, 0, 99]),
+        "poison glue IP must never appear in the answer section"
+    );
+}
+
+/// Each client receives a response with its own TXID regardless of query coalescing.
+///
+/// When the InflightTracker coalesces concurrent queries for the same name, each
+/// follower must still get its own TXID in the response, not the leader's.
+#[tokio::test]
+async fn txid_isolation_under_concurrent_queries() {
+    let auth_store = Arc::new(DnsStoreMemory::new());
+    auth_store.insert_record(
+        "coal.iter.test",
+        RecordType::A,
+        vec![1, 1, 1, 1],
+        300,
+        ValidationState::Indeterminate,
+    );
+
+    let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
+    let resolver = Arc::new(IterativeResolver::new(4).with_root_hints(vec![auth.udp_addr]));
+    let srv = helpers::spawn_with_resolver(Arc::new(DnsStoreMemory::new()), resolver).await;
+
+    let queries: Vec<Vec<u8>> = (1u16..=5)
+        .map(|id| DnsMessage::query(id * 0x1111, "coal.iter.test", RecordType::A).to_bytes())
+        .collect();
+
+    let results =
+        futures::future::join_all(queries.iter().map(|q| helpers::udp_query(srv.udp_addr, q)))
+            .await;
+
+    for (i, raw) in results.iter().enumerate() {
+        let sent_id = (i as u16 + 1) * 0x1111;
+        let recv_id = u16::from_be_bytes([raw[0], raw[1]]);
+        assert_eq!(
+            recv_id, sent_id,
+            "client {i}: TXID in response ({recv_id:#06x}) must match sent TXID ({sent_id:#06x})"
+        );
+    }
+}
+
+/// A CNAME record pointing to a non-existent target must yield an NXDOMAIN response.
+///
+/// The iterative resolver follows the CNAME, queries the auth server for the target,
+/// and propagates the NXDOMAIN back to the client rather than returning NoError
+/// with an incomplete answer.
+#[tokio::test]
+async fn cname_target_nxdomain() {
+    let auth_store = Arc::new(DnsStoreMemory::new());
+
+    // Store a CNAME for the alias: alias.cname.test → missing.cname.test.
+    // The target (missing.cname.test) is not in the store, so querying it yields NXDOMAIN.
+    let alias = Domain::new("alias.cname.test");
+    let alias_q = DnsQuestion {
+        size: alias.wire_len() + 4,
+        name: alias.clone(),
+        record_type: RecordType::A,
+        record_class: RecordClass::IN,
+    };
+    let cname_rdata = Domain::new("missing.cname.test").to_qname_full();
+    let cname_rr = DnsResourceRecord::new(
+        alias.clone(),
+        RecordType::CNAME,
+        RecordClass::IN,
+        300,
+        cname_rdata,
+    );
+    let mut hdr = DnsHeader::new();
+    hdr.query_response = true;
+    hdr.response_code = ResponseCode::NoError;
+    hdr.question_count = 1;
+    hdr.answer_count = 1;
+    auth_store.update(CacheUpdate::Positive {
+        qname: "alias.cname.test".to_string(),
+        qtype: RecordType::A,
+        wire: Arc::new(RawDnsWire::from(DnsMessage {
+            header: hdr,
+            questions: vec![alias_q],
+            answers: vec![cname_rr],
+            authority: vec![],
+            additional: vec![],
+        })),
+        ttl_secs: Some(300),
+        state: ValidationState::Indeterminate,
+    });
+    // missing.cname.test is intentionally absent → auth returns NXDOMAIN.
+
+    let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
+    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let srv = helpers::spawn_with_resolver(Arc::new(DnsStoreMemory::new()), resolver).await;
+
+    let query = DnsMessage::query(0x0001, "alias.cname.test", RecordType::A).to_bytes();
+    let raw = helpers::udp_query(srv.udp_addr, &query).await;
+    let msg = DnsMessage::from_bytes(&raw).unwrap();
+
+    assert_eq!(
+        msg.header.response_code,
+        ResponseCode::NameError,
+        "CNAME pointing to a non-existent target must yield NXDOMAIN"
+    );
+}

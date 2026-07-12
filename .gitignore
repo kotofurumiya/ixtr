@@ -1,0 +1,36 @@
+# General OS files
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# Rust / Cargo artifacts
+/target/
+
+# IDE/editor specific
+/.vscode/
+/.idea/
+*.iml
+
+# Build outputs
+/debug/
+/release/
+
+# Temporary files
+*.tmp
+*.temp
+*~
+*.swp
+*.swo
+
+# Logs
+*.log
+
+# Miscellaneous
+*.bak
+*.old
+*.tar
+*.gz
+*.zip

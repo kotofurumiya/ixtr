@@ -1,0 +1,75 @@
+name: Bump Version
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release (v0.0.0 or 0.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+# Serialize bumps on the same branch so two runs can't race on the commit/push.
+concurrency:
+  group: bump-${{ github.ref }}
+  cancel-in-progress: false
+
+# Flow:
+#   validate the version input and normalize it to bare X.Y.Z form
+#   -> fail early if that tag already exists
+#   -> write the version into Cargo.toml and Cargo.lock
+#   -> commit the bump and push a vX.Y.Z tag
+#
+# The Release workflow is not triggered automatically; run it separately via
+# workflow_dispatch, selecting the tag this workflow just pushed.
+jobs:
+  bump:
+    name: Bump version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      # Accept both "v0.0.0" and "0.0.0"; anything else fails the workflow.
+      - name: Validate and normalize version
+        id: version
+        run: |
+          raw="${{ inputs.version }}"
+          if [[ ! "$raw" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid version '$raw' (expected v0.0.0 or 0.0.0 format)"
+            exit 1
+          fi
+          version="${raw#v}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      # Fail before doing any work if the tag already exists, rather than
+      # discovering it at the final push.
+      - name: Ensure tag does not already exist
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/${{ steps.version.outputs.tag }}" >/dev/null; then
+            echo "::error::Tag ${{ steps.version.outputs.tag }} already exists."
+            exit 1
+          fi
+
+      # Matches only the package version, not nested dependency version
+      # fields; Cargo.lock's ixtr entry is anchored via its preceding
+      # "name" line.
+      - name: Update Cargo.toml and Cargo.lock
+        run: |
+          sed -i -E "s/^version = \".*\"/version = \"${{ steps.version.outputs.version }}\"/" Cargo.toml
+          sed -i "/^name = \"ixtr\"\$/,+1 s/^version = \".*\"/version = \"${{ steps.version.outputs.version }}\"/" Cargo.lock
+
+      # Runners have no git identity configured; set one so the commit is
+      # attributed to the github-actions bot.
+      - name: Commit and tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          git commit -m "chore(release): bump version to ${{ steps.version.outputs.version }}"
+          git tag "${{ steps.version.outputs.tag }}"
+          git push origin HEAD:${{ github.ref_name }}
+          git push origin "${{ steps.version.outputs.tag }}"
