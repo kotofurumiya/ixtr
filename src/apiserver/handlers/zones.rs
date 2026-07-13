@@ -5,10 +5,11 @@ use axum::{
 };
 
 use super::common::normalize_zone;
+use super::services::group_to_response;
 use crate::apiserver::{
     api_server::AppState,
     auth::AuthToken,
-    models::{CreateZone, ErrorBody, RRset, ZoneResponse},
+    models::{CreateZone, ErrorBody, RRset, ZoneList, ZoneResponse},
 };
 use crate::server::store::DnsStore;
 use crate::utils::time::Clock;
@@ -17,14 +18,14 @@ use crate::utils::time::Clock;
 pub async fn list<S: DnsStore, C: Clock>(
     _auth: AuthToken,
     State(state): State<AppState<S, C>>,
-) -> Json<Vec<ZoneResponse>> {
+) -> Json<ZoneList> {
     let zones = state.zone_registry.list_zones();
-    Json(
-        zones
+    Json(ZoneList {
+        zones: zones
             .into_iter()
             .map(|name| zone_response(&state, name))
             .collect(),
-    )
+    })
 }
 
 /// `POST /api/v1/zones` - register a new zone.
@@ -43,6 +44,7 @@ pub async fn create<S: DnsStore, C: Clock>(
         Json(ZoneResponse {
             name,
             rrsets: vec![],
+            services: vec![],
         }),
     )
 }
@@ -65,8 +67,9 @@ pub async fn get<S: DnsStore, C: Clock>(
     Ok(Json(zone_response(&state, zone)))
 }
 
-/// Builds the `ZoneResponse` for a zone, populating its RRsets from the
-/// zone registry so `list` and `get` return consistent data.
+/// Builds the `ZoneResponse` for a zone, populating its RRsets and service
+/// groups from their respective registries so `list` and `get` return
+/// consistent data.
 fn zone_response<S: DnsStore, C: Clock>(state: &AppState<S, C>, zone: String) -> ZoneResponse {
     let rrsets = state
         .zone_registry
@@ -80,7 +83,19 @@ fn zone_response<S: DnsStore, C: Clock>(state: &AppState<S, C>, zone: String) ->
         })
         .collect();
 
-    ZoneResponse { name: zone, rrsets }
+    let services = state
+        .dns_sync
+        .registry
+        .list_groups_for_zone(&zone)
+        .iter()
+        .map(group_to_response)
+        .collect();
+
+    ZoneResponse {
+        name: zone,
+        rrsets,
+        services,
+    }
 }
 
 /// `DELETE /api/v1/zones/:zone` - remove a zone and mark its apex as NXDOMAIN.
@@ -172,6 +187,7 @@ mod tests {
         let Json(zones) = list(AuthToken, State(state)).await;
 
         let zone = zones
+            .zones
             .iter()
             .find(|z| z.name == "example.com")
             .expect("example.com must be in the zone list");
@@ -184,6 +200,50 @@ mod tests {
                 .iter()
                 .any(|r| r.record_type == "A" && r.name == "www")
         );
+    }
+
+    /// A zone with no records of its own but a registered service must still
+    /// show up in the zone listing, with its service group embedded alongside
+    /// the (empty except for the synthesized SOA) rrsets.
+    #[tokio::test]
+    async fn zone_response_embeds_services_registered_under_it() {
+        use crate::apiserver::service_registry::Instance;
+
+        let state = test_state();
+        state.dns_sync.registry.upsert_instance(
+            "api.example.test",
+            "example.test",
+            "api",
+            "i1",
+            Instance {
+                ip: "10.0.0.9".parse().unwrap(),
+                ttl_server_secs: 30,
+                ttl_client_secs: 30,
+                last_renewed_at: 0,
+                health_check_liveness: None,
+                health_check_readiness: None,
+                liveness: crate::apiserver::models::ProbeStatus::NotConfigured,
+                readiness: crate::apiserver::models::ProbeStatus::NotConfigured,
+            },
+        );
+        state
+            .zone_registry
+            .ensure_zone(&*state.store, "example.test");
+
+        let Json(zones) = list(AuthToken, State(state.clone())).await;
+        let from_list = zones
+            .zones
+            .into_iter()
+            .find(|z| z.name == "example.test")
+            .expect("example.test must be in the zone list");
+        assert_eq!(from_list.services.len(), 1);
+        assert_eq!(from_list.services[0].domain, "api.example.test");
+
+        let Json(from_get) = get(AuthToken, State(state), Path("example.test".to_string()))
+            .await
+            .expect("zone must exist");
+        assert_eq!(from_get.services.len(), 1);
+        assert_eq!(from_get.services[0].domain, "api.example.test");
     }
 
     #[tokio::test]
@@ -215,6 +275,7 @@ mod tests {
 
         let Json(zones) = list(AuthToken, State(state.clone())).await;
         let from_list = zones
+            .zones
             .into_iter()
             .find(|z| z.name == "example.com")
             .expect("example.com must be in the zone list");

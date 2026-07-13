@@ -31,6 +31,25 @@ pub struct ZoneResponse {
     /// FQDN without trailing dot (e.g. "example.com").
     pub name: String,
     pub rrsets: Vec<RRset>,
+    pub services: Vec<ServiceResponse>,
+}
+
+/// Response body for `GET /api/v1/zones`.
+#[derive(Debug, Serialize)]
+pub struct ZoneList {
+    pub zones: Vec<ZoneResponse>,
+}
+
+/// Response body for `GET /api/v1/zones/{zone}/records`.
+#[derive(Debug, Serialize)]
+pub struct RRsetList {
+    pub rrsets: Vec<RRset>,
+}
+
+/// Response body for `GET /api/v1/services`.
+#[derive(Debug, Serialize)]
+pub struct ServiceList {
+    pub services: Vec<ServiceResponse>,
 }
 
 /// Request body for `POST /zones`.
@@ -108,7 +127,7 @@ pub struct RegisterInstanceBody {
 }
 
 /// One registered instance within a service group, as returned by the API.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct InstanceResponse {
     pub instance_id: String,
     pub ip: String,
@@ -124,7 +143,7 @@ pub struct InstanceResponse {
 }
 
 /// A service group (one domain) with every instance currently registered under it.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ServiceResponse {
     pub name: String,
     pub zone: String,

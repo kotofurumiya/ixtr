@@ -138,6 +138,16 @@ impl ServiceRegistry {
         self.lock_read().values().cloned().collect()
     }
 
+    /// Returns every group registered under `zone`, for embedding a zone's
+    /// services alongside its records in the zone resource.
+    pub fn list_groups_for_zone(&self, zone: &str) -> Vec<ServiceGroup> {
+        self.lock_read()
+            .values()
+            .filter(|g| g.zone == zone)
+            .cloned()
+            .collect()
+    }
+
     /// Removes one instance from its domain's group. Returns the removed instance,
     /// if any. When the group becomes empty it is removed entirely so the map does
     /// not accumulate stale entries for domains with no instances left.
