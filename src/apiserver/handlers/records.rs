@@ -8,7 +8,7 @@ use super::common::normalize_zone;
 use crate::apiserver::{
     api_server::AppState,
     auth::AuthToken,
-    models::{ErrorBody, RRset, RecordContent, UpsertRRset},
+    models::{ErrorBody, RRset, RRsetList, RecordContent, UpsertRRset},
 };
 use crate::dns::dns_message::{DnsMessage, DnsResourceRecord, Domain, RecordClass, RecordType};
 use crate::server::store::{DnsStore, LookupResult};
@@ -29,11 +29,11 @@ pub async fn list<S: DnsStore, C: Clock>(
     _auth: AuthToken,
     State(state): State<AppState<S, C>>,
     Path(zone): Path<String>,
-) -> Json<Vec<RRset>> {
+) -> Json<RRsetList> {
     let zone = normalize_zone(&zone);
     let records = state.zone_registry.list_records(&zone);
-    Json(
-        records
+    Json(RRsetList {
+        rrsets: records
             .into_iter()
             .map(|(name, rtype, entry)| RRset {
                 name,
@@ -42,7 +42,7 @@ pub async fn list<S: DnsStore, C: Clock>(
                 records: entry.records,
             })
             .collect(),
-    )
+    })
 }
 
 /// `POST /api/v1/zones/:zone/records/:name/:record_type` - upsert an RRset.
@@ -66,6 +66,17 @@ pub async fn upsert<S: DnsStore, C: Clock>(
             Json(ErrorBody::new("unknown record type")),
         )
     })?;
+
+    // Service registrations take priority over a later zone record: reject
+    // rather than silently overwriting the DNS answer they synthesize.
+    if state.dns_sync.registry.contains_rtype(&fqdn, parsed_rtype) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorBody::new(
+                "a service is already registered for this domain and type",
+            )),
+        ));
+    }
 
     // Build one DnsResourceRecord per content entry.
     let fqdn_domain = Domain::new(&fqdn);

@@ -13,7 +13,8 @@ use crate::apiserver::{
     auth::AuthToken,
     health_check::probe_task_key,
     models::{
-        ErrorBody, InstanceResponse, ProbeKind, ProbeStatus, RegisterInstanceBody, ServiceResponse,
+        ErrorBody, InstanceResponse, ProbeKind, ProbeStatus, RegisterInstanceBody, ServiceList,
+        ServiceResponse,
     },
     service_registry::{Instance, ServiceGroup},
 };
@@ -49,7 +50,7 @@ fn instance_to_response(instance_id: &str, instance: &Instance) -> InstanceRespo
     }
 }
 
-fn group_to_response(group: &ServiceGroup) -> ServiceResponse {
+pub(super) fn group_to_response(group: &ServiceGroup) -> ServiceResponse {
     ServiceResponse {
         name: group.name.clone(),
         zone: group.zone.clone(),
@@ -75,6 +76,10 @@ async fn register_instance<S: DnsStore, C: Clock>(
     body: RegisterInstanceBody,
 ) -> Result<InstanceResponse, (StatusCode, Json<ErrorBody>)> {
     let domain = domain_for(zone, name);
+
+    // A service is addressed under a zone just like a record; registering the
+    // first instance in a new zone implicitly creates it, mirroring records::upsert.
+    state.zone_registry.ensure_zone(&*state.store, zone);
 
     let ip: IpAddr = match &body.ip {
         Some(s) => s.parse().map_err(|_| {
@@ -265,9 +270,11 @@ pub async fn get_group<S: DnsStore, C: Clock>(
 pub async fn list<S: DnsStore, C: Clock>(
     _auth: AuthToken,
     State(state): State<AppState<S, C>>,
-) -> Json<Vec<ServiceResponse>> {
+) -> Json<ServiceList> {
     let groups = state.dns_sync.registry.list_groups();
-    Json(groups.iter().map(group_to_response).collect())
+    Json(ServiceList {
+        services: groups.iter().map(group_to_response).collect(),
+    })
 }
 
 /// `DELETE /api/v1/zones/{zone}/services/{name}/instances/{instance_id}` -

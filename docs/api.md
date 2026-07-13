@@ -1,8 +1,39 @@
 # HTTP REST API
 
-The HTTP REST API is disabled by default. Enable it with `IXTR_API_ENABLE=true`. The default base URL is `http://127.0.0.1:8853`.
+The HTTP REST API is disabled by default. Enable it with `IXTR_API_ENABLE=true`.
+
+The default base URL is `http://127.0.0.1:8853`.
 
 All request and response bodies use `Content-Type: application/json`, except where noted.
+
+Shell examples in this document assume `$BASE` is the API base URL and `$TOKEN` is a valid `IXTR_API_KEY`.
+
+## Contents
+
+- [Authentication](#authentication)
+- [Error format](#error-format)
+- [Health](#health)
+  - `GET /healthcheck`
+- [Metrics](#metrics)
+  - `GET /metrics`
+  - `GET /metrics/prometheus`
+- [Zones](#zones)
+  - `GET /api/v1/zones`
+  - `POST /api/v1/zones`
+  - `GET /api/v1/zones/{zone}`
+  - `DELETE /api/v1/zones/{zone}`
+- [Records](#records)
+  - `GET /api/v1/zones/{zone}/records`
+  - `POST /api/v1/zones/{zone}/records/{name}/{type}`
+  - `GET /api/v1/zones/{zone}/records/{name}/{type}`
+  - `DELETE /api/v1/zones/{zone}/records/{name}/{type}`
+- [Services](#services)
+  - `POST /api/v1/zones/{zone}/services/{name}/instances`
+  - `POST /api/v1/zones/{zone}/services/{name}/instances/{instance_id}`
+  - `GET /api/v1/services`
+  - `GET /api/v1/zones/{zone}/services/{name}`
+  - `DELETE /api/v1/zones/{zone}/services/{name}/instances/{instance_id}`
+- [Supported record types](#supported-record-types)
 
 ## Authentication
 
@@ -12,7 +43,9 @@ Every endpoint except `/healthcheck` requires:
 Authorization: Bearer <token>
 ```
 
-Set `IXTR_API_KEY` to the expected token. If `IXTR_API_KEY` is unset, all requests are rejected, since no token matches an absent key.
+Set `IXTR_API_KEY` to the expected token.
+
+If `IXTR_API_KEY` is unset, every request is rejected. No token can match an absent key.
 
 | Response | Condition |
 |---|---|
@@ -29,21 +62,46 @@ All errors return:
 { "error": "human-readable message" }
 ```
 
-Common status codes: `400` bad input, `401` unauthorized, `404` not found, `409` conflict, `422` invalid record content, `500` internal error.
+Common status codes:
+
+- `400` bad input
+- `401` unauthorized
+- `404` not found
+- `409` conflict
+- `422` invalid record content
+- `500` internal error
 
 ## Health
 
-### GET /healthcheck
+### GET `/healthcheck`
 
-No authentication required. Returns `200 OK` with plain text `ok`.
+No authentication required.
+
+Returns `200 OK` with plain text `ok`.
+
+```bash
+curl -s "$BASE/healthcheck"
+# ok
+```
 
 ## Metrics
 
-Both endpoints are unauthenticated, like `/healthcheck`: they expose operational data meant for monitoring tooling rather than a managed resource under `/api/v1`. Both allow cross-origin reads (`Access-Control-Allow-Origin: *`) so browser-based dashboards can fetch them directly. Both return `404` with the standard error body if metrics collection is disabled.
+Both metrics endpoints:
+- Are unauthenticated, like `/healthcheck`. They expose operational data meant for monitoring tooling, not a managed resource under `/api/v1`.
+- Allow cross-origin reads (`Access-Control-Allow-Origin: *`), so browser-based dashboards can fetch them directly.
+- Return `404` with the standard error body if metrics collection is disabled.
 
-### GET /metrics
+### GET `/metrics`
 
-Returns `200 OK` with the latest published metrics snapshot as JSON. Attribute lists are `[key, value]` pairs rather than objects. `buckets` lists only finite upper bounds; the implicit `+Inf` bucket's cumulative count is not repeated there since it always equals `count`:
+Returns `200 OK` with the latest published metrics snapshot as JSON.
+
+Attribute lists are `[key, value]` pairs rather than objects.
+
+`buckets` lists only finite upper bounds. The implicit `+Inf` bucket's cumulative count is not repeated there, since it always equals `count`.
+
+```bash
+curl -s "$BASE/metrics"
+```
 
 ```json
 {
@@ -67,32 +125,52 @@ Returns `200 OK` with the latest published metrics snapshot as JSON. Attribute l
 }
 ```
 
-### GET /metrics/prometheus
+### GET `/metrics/prometheus`
 
-Returns `200 OK` with the same snapshot rendered in [Prometheus text exposition format](https://github.com/prometheus/docs/blob/main/docs/instrumenting/exposition_formats.md) (`Content-Type: text/plain; version=0.0.4`).
+Returns `200 OK` with the same snapshot rendered in [Prometheus text exposition format](https://github.com/prometheus/docs/blob/main/docs/instrumenting/exposition_formats.md).
+
+Content type: `text/plain; version=0.0.4`.
+
+```bash
+curl -s "$BASE/metrics/prometheus"
+# dns_cache_entries 128
+# dns_query_count{transport="udp"} 42
+```
 
 ## Zones
 
-Zone names are FQDNs without a trailing dot (e.g. `example.com`), normalized to lowercase. Zones are created implicitly when a record is upserted, so explicit zone creation is typically unnecessary.
+Zone names follow these rules:
+- FQDN without a trailing dot (e.g. `example.com`)
+- Normalized to lowercase
 
-### GET /api/v1/zones
+Zones are created implicitly, either when a record is upserted or when a service instance is registered. Explicit zone creation is typically unnecessary.
+
+### GET `/api/v1/zones`
 
 Returns `200 OK` with a list of all zones.
 
-```json
-[
-  { "name": "example.com", "rrsets": [] }
-]
+Each zone includes its RRsets and the service groups registered under it.
+
+```bash
+curl -s "$BASE/api/v1/zones" -H "Authorization: Bearer $TOKEN"
 ```
 
-### POST /api/v1/zones
+```json
+{
+  "zones": [
+    { "name": "example.com", "rrsets": [], "services": [] }
+  ]
+}
+```
+
+### POST `/api/v1/zones`
 
 Creates a zone. Returns `201 Created`.
 
-Request:
-
-```json
-{ "name": "example.com" }
+```bash
+curl -s -X POST "$BASE/api/v1/zones" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name": "example.com"}'
 ```
 
 Response:
@@ -100,13 +178,20 @@ Response:
 ```json
 {
   "name": "example.com",
-  "rrsets": []
+  "rrsets": [],
+  "services": []
 }
 ```
 
-### GET /api/v1/zones/{zone}
+### GET `/api/v1/zones/{zone}`
 
-Returns `200 OK` with all RRsets in the zone. Returns `404` if the zone does not exist.
+Returns `200 OK` with all RRsets and service groups in the zone.
+
+Returns `404` if the zone does not exist.
+
+```bash
+curl -s "$BASE/api/v1/zones/example.com" -H "Authorization: Bearer $TOKEN"
+```
 
 ```json
 {
@@ -118,53 +203,72 @@ Returns `200 OK` with all RRsets in the zone. Returns `404` if the zone does not
       "ttl_client_secs": 300,
       "records": [{ "content": "192.0.2.1" }]
     }
+  ],
+  "services": [
+    {
+      "name": "web",
+      "zone": "example.com",
+      "domain": "web.example.com",
+      "instances": [ ]
+    }
   ]
 }
 ```
 
-### DELETE /api/v1/zones/{zone}
+### DELETE `/api/v1/zones/{zone}`
 
-Deletes a zone and marks all its records as NXDOMAIN. Returns `204 No Content`.
+Deletes a zone and marks all its records as NXDOMAIN.
+
+Returns `204 No Content`.
+
+```bash
+curl -s -X DELETE "$BASE/api/v1/zones/example.com" -H "Authorization: Bearer $TOKEN"
+```
 
 ## Records
 
-Record names are relative to the zone. Use `@` for the zone apex. Names and zone names are normalized to lowercase.
+Record names follow these rules:
+- Relative to the zone. Use `@` for the zone apex.
+- Normalized to lowercase, along with the zone name.
 
-Zone records are permanent: they have no server-side TTL and persist until explicitly deleted.
+Zone records are permanent. They have no server-side TTL, and persist until explicitly deleted.
 
-### GET /api/v1/zones/{zone}/records
+### GET `/api/v1/zones/{zone}/records`
 
 Returns `200 OK` with all RRsets in a zone.
 
-```json
-[
-  {
-    "name": "www",
-    "record_type": "A",
-    "ttl_client_secs": 300,
-    "records": [{ "content": "192.0.2.1" }]
-  }
-]
+```bash
+curl -s "$BASE/api/v1/zones/example.com/records" -H "Authorization: Bearer $TOKEN"
 ```
 
-### POST /api/v1/zones/{zone}/records/{name}/{type}
+```json
+{
+  "rrsets": [
+    {
+      "name": "www",
+      "record_type": "A",
+      "ttl_client_secs": 300,
+      "records": [{ "content": "192.0.2.1" }]
+    }
+  ]
+}
+```
 
-Creates or replaces an RRset atomically. Returns `201 Created`.
+### POST `/api/v1/zones/{zone}/records/{name}/{type}`
+
+Creates or replaces an RRset atomically.
+
+Returns `201 Created`.
 
 Path parameters:
 - `{zone}`: zone name, e.g. `example.com`
 - `{name}`: relative record name, e.g. `www` or `@` for apex
 - `{type}`: record type in uppercase, e.g. `A`, `AAAA`, `MX`
 
-Request:
-
-```json
-{
-  "ttl_client_secs": 300,
-  "records": [
-    { "content": "192.0.2.1" }
-  ]
-}
+```bash
+curl -s -X POST "$BASE/api/v1/zones/example.com/records/www/A" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"ttl_client_secs": 300, "records": [{"content": "192.0.2.1"}]}'
 ```
 
 | Field | Type | Description |
@@ -186,107 +290,156 @@ Response:
 }
 ```
 
-Errors: `400` unknown record type, `422` invalid content for the given type.
+Errors:
+- `400` unknown record type
+- `409` a service is already registered for this domain and record type
+- `422` invalid content for the given type
 
-### GET /api/v1/zones/{zone}/records/{name}/{type}
+### GET `/api/v1/zones/{zone}/records/{name}/{type}`
 
 Returns `200 OK` with the same shape as the upsert response.
 
-Errors: `400` unknown type, `404` not found, `500` internal parse error.
+```bash
+curl -s "$BASE/api/v1/zones/example.com/records/www/A" -H "Authorization: Bearer $TOKEN"
+```
 
-### DELETE /api/v1/zones/{zone}/records/{name}/{type}
+Errors:
+- `400` unknown type
+- `404` not found
+- `500` internal parse error
 
-Deletes an RRset and marks the name/type as NODATA with a TTL of 86,400 seconds. Returns `204 No Content`.
+### DELETE `/api/v1/zones/{zone}/records/{name}/{type}`
+
+Deletes an RRset and marks the name/type as NODATA with a TTL of 86,400 seconds.
+
+Returns `204 No Content`.
+
+```bash
+curl -s -X DELETE "$BASE/api/v1/zones/example.com/records/www/A" -H "Authorization: Bearer $TOKEN"
+```
 
 ## Services
 
-A service is identified by its fully qualified domain (`{name}.{zone}`, or just
-`{zone}` when `name` is `@`) and holds one or more *instances*: independent
-registrants that each carry their own IP, TTL, and health check state.
+A service is identified by its fully qualified domain: `{name}.{zone}`, or just `{zone}` when `name` is `@`.
 
-Multiple instances can register the same domain concurrently. The DNS answer
-for the domain aggregates every instance currently registered under it
-(subject to the readiness gate described below), enabling redundancy and
-round-robin DNS.
+A service holds one or more instances. Each instance is an independent registrant with its own IP, TTL, and health check state. Multiple instances can register the same domain concurrently, enabling redundancy and round-robin DNS.
 
-Registrations are ephemeral: each instance carries a server-side TTL and must be
-renewed periodically, or the server removes it once the TTL lapses. Use
-`ixtr service register` for periodic self-registration.
+#### Aggregation
 
-Service registrations are separate from zone records. If a zone record already
-exists for the same domain and record type (A or AAAA), registration returns
-`409 Conflict`.
+The DNS answer for the domain combines every instance currently registered, subject to the readiness gate (see [Health checks](#health-checks)).
 
-### POST /api/v1/zones/{zone}/services/{name}/instances
+```bash
+# Two instances register the same domain, each with its own IP.
+curl -s -X POST "$BASE/api/v1/zones/example.com/services/web/instances/i1" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"ttl_server_secs": 60, "ttl_client_secs": 30, "ip": "192.0.2.10"}'
 
-Registers a new instance with a server-generated `instance_id` (128 bits of
-randomness, hex-encoded). Returns `201 Created`.
+curl -s -X POST "$BASE/api/v1/zones/example.com/services/web/instances/i2" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"ttl_server_secs": 60, "ttl_client_secs": 30, "ip": "192.0.2.11"}'
 
-### POST /api/v1/zones/{zone}/services/{name}/instances/{instance_id}
+# The DNS answer aggregates both instances.
+dig @127.0.0.1 -p 1553 web.example.com A +short
+# 192.0.2.10
+# 192.0.2.11
+```
 
-Registers a new instance, or renews an existing one, with a caller-chosen
-`instance_id`. Idempotent: repeated calls with the same `instance_id` renew that
-instance in place. Returns `200 OK`.
+#### Expiry
 
-Path parameters:
-- `{zone}`: zone name, e.g. `example.com`
-- `{name}`: zone-relative service name, e.g. `web`, or `@` for the zone apex
-- `{instance_id}`: caller-chosen registrant identifier, unique within this service
+Registrations are ephemeral. Each instance carries a server-side TTL and must be renewed periodically, or the server removes it once the TTL lapses.
 
-Request (same body for both routes):
+Use `ixtr service register` for periodic self-registration.
+
+```bash
+# Register an instance with a 60-second server-side TTL.
+curl -s -X POST "$BASE/api/v1/zones/example.com/services/web/instances/i1" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"ttl_server_secs": 60, "ttl_client_secs": 30, "ip": "192.0.2.10"}'
+
+# With no renewal call, the instance is swept once the TTL lapses.
+sleep 61
+curl -s "$BASE/api/v1/zones/example.com/services/web" -H "Authorization: Bearer $TOKEN"
+# {"error":"not found"}
+```
+
+#### Conflict with zone records
+
+A service and a zone record share the same (domain, record type) slot in DNS answers. Whichever exists first wins:
+
+- Registering an instance where a zone record already occupies that domain and type returns `409 Conflict`.
+- Upserting a zone record where a service already occupies that domain and type returns `409 Conflict`.
+
+```bash
+# A service registers api.example.com first.
+curl -s -X POST "$BASE/api/v1/zones/example.com/services/api/instances/i1" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"ttl_server_secs": 60, "ttl_client_secs": 30, "ip": "10.0.0.1"}'
+
+# A zone record for the same name and type is rejected, not silently applied.
+curl -s -X POST "$BASE/api/v1/zones/example.com/records/api/A" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"ttl_client_secs": 60, "records": [{"content": "9.9.9.9"}]}'
+# {"error":"a service is already registered for this domain and record type"}
+```
+
+### POST `/api/v1/zones/{zone}/services/{name}/instances`
+
+Registers a new instance with a server-generated `instance_id` (128 bits of randomness, hex-encoded). The generated id comes back in the response body.
+
+Every call creates a new instance. There is no `instance_id` to target, so this route cannot renew an existing one.
+
+Use it when the caller does not track its own instance identity, for example a short-lived batch job that registers once and lets the entry expire on its own.
+
+Returns `201 Created`.
+
+Minimal request, using the client's remote address as `ip` and no health checks:
+
+```bash
+curl -s -X POST "$BASE/api/v1/zones/example.com/services/web/instances" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"ttl_server_secs": 60, "ttl_client_secs": 30}'
+```
+
+Minimal response:
 
 ```json
 {
+  "instance_id": "3f9c1a2b8e4d4f6a9b0c1d2e3f4a5b6c",
+  "ip": "192.0.2.10",
+  "record_type": "A",
   "ttl_server_secs": 60,
   "ttl_client_secs": 30,
-  "ip": "192.0.2.10",
-  "health_check_liveness": {
-    "probe": { "type": "http", "url": "http://localhost:8080/live", "method": "get" },
-    "interval_ms": 5000,
-    "timeout_ms": 1000
-  },
-  "health_check_readiness": {
-    "probe": { "type": "tcp", "host": "localhost", "port": 8080 },
-    "interval_ms": 2000,
-    "timeout_ms": 500
-  }
+  "last_renewed_at": 1716000000000,
+  "liveness": "not_configured",
+  "readiness": "not_configured",
+  "health_check_liveness": null,
+  "health_check_readiness": null
 }
 ```
 
-| Field | Type | Description |
-|---|---|---|
-| `ttl_server_secs` | `u32` | How long the server retains this instance before it is swept as stale (seconds) |
-| `ttl_client_secs` | `u32` | TTL contributed to the domain's aggregated DNS answer (seconds) |
-| `ip` | `string` or `null` | IP address to register; omit to use the client's remote address |
-| `health_check_liveness` | object or `null` | Pull-model liveness probe configuration; omit to preserve the existing one |
-| `health_check_readiness` | object or `null` | Pull-model readiness probe configuration; omit to preserve the existing one |
+Full request, with an explicit `ip` and both probe types configured:
 
-**`health_check_liveness` / `health_check_readiness` object:**
+```bash
+curl -s -X POST "$BASE/api/v1/zones/example.com/services/web/instances" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{
+    "ttl_server_secs": 60,
+    "ttl_client_secs": 30,
+    "ip": "192.0.2.10",
+    "health_check_liveness": {
+      "probe": { "type": "http", "url": "http://localhost:8080/live", "method": "get" },
+      "interval_ms": 5000,
+      "timeout_ms": 1000
+    },
+    "health_check_readiness": {
+      "probe": { "type": "tcp", "host": "localhost", "port": 8080 },
+      "interval_ms": 2000,
+      "timeout_ms": 500
+    }
+  }'
+```
 
-| Field | Type | Description |
-|---|---|---|
-| `probe` | object | Probe target (see probe types below) |
-| `interval_ms` | `u32` | How often to run the probe (milliseconds) |
-| `timeout_ms` | `u32` | Probe timeout (milliseconds) |
-
-**Probe types** (`probe.type`):
-
-| Type | Additional fields | Description |
-|---|---|---|
-| `"tcp"` | `host` (string), `port` (u16) | Opens a TCP connection to the given host and port |
-| `"http"` | `url` (string), `method` (`"get"` / `"head"` / `"post"`, optional) | Sends an HTTP request; 2xx = success. Default method is `get` |
-
-Only readiness affects whether an instance appears in DNS answers; liveness is
-informational only.
-
-When `health_check_readiness` is configured, the instance is excluded from DNS
-answers until its first successful probe, and excluded again if a later probe
-fails. Without a readiness check configured, the instance is always included.
-
-Supplying a probe configuration for the first time, or replacing an existing
-one, resets that probe's status to `"unknown"` until the next scheduled run.
-
-Response. `record_type` is `"A"` for IPv4 or `"AAAA"` for IPv6.
+Full response:
 
 ```json
 {
@@ -311,40 +464,115 @@ Response. `record_type` is `"A"` for IPv4 or `"AAAA"` for IPv6.
 }
 ```
 
-Errors: `400` invalid IP address, `409` zone record conflict.
+### POST `/api/v1/zones/{zone}/services/{name}/instances/{instance_id}`
 
-### GET /api/v1/services
+Registers a new instance, or renews an existing one, with a caller-chosen `instance_id`. This is the route `ixtr service register` uses.
 
-Returns `200 OK` with a list of every service group across all zones, each with
-its current instances.
+Idempotent. A repeated call with the same `instance_id` renews that instance instead of creating a new one. It refreshes `last_renewed_at` and resets the server-side TTL.
 
-```json
-[
-  {
-    "name": "web",
-    "zone": "example.com",
-    "domain": "web.example.com",
-    "instances": [ ]
-  }
-]
+Use this route for long-lived processes that register once and renew on a timer (see [Expiry](#expiry)). The process just keeps calling the same URL, with no server-generated id to remember.
+
+Returns `200 OK`.
+
+Path parameters:
+- `{zone}`: zone name, e.g. `example.com`
+- `{name}`: zone-relative service name, e.g. `web`, or `@` for the zone apex
+- `{instance_id}`: caller-chosen registrant identifier, unique within this service
+
+Both routes take the same request body, shown in the minimal and full examples above. Only `ttl_server_secs` and `ttl_client_secs` are required; every other field can be omitted.
+
+| Field | Type | Description |
+|---|---|---|
+| `ttl_server_secs` | `u32` | How long the server retains this instance before it is swept as stale (seconds) |
+| `ttl_client_secs` | `u32` | TTL contributed to the domain's aggregated DNS answer (seconds) |
+| `ip` | `string` or `null` | IP address to register; omit to use the client's remote address |
+| `health_check_liveness` | object or `null` | Pull-model liveness probe configuration; omit to preserve the existing one |
+| `health_check_readiness` | object or `null` | Pull-model readiness probe configuration; omit to preserve the existing one |
+
+#### Health checks
+
+**`health_check_liveness` / `health_check_readiness` object:**
+
+| Field | Type | Description |
+|---|---|---|
+| `probe` | object | Probe target (see probe types below) |
+| `interval_ms` | `u32` | How often to run the probe (milliseconds) |
+| `timeout_ms` | `u32` | Probe timeout (milliseconds) |
+
+**Probe types** (`probe.type`):
+
+| Type | Additional fields | Description |
+|---|---|---|
+| `"tcp"` | `host` (string), `port` (u16) | Opens a TCP connection to the given host and port |
+| `"http"` | `url` (string), `method` (`"get"` / `"head"` / `"post"`, optional) | Sends an HTTP request; 2xx = success. Default method is `get` |
+
+Readiness gates DNS eligibility. Liveness is informational only.
+
+- No readiness check: the instance is always included.
+- Readiness check configured: excluded until the first successful probe, then excluded again on any later failure.
+- New or replaced probe config: resets to `"unknown"` until the next scheduled run.
+
+Both routes return the same response shape (see the examples above). `record_type` is `"A"` for IPv4 or `"AAAA"` for IPv6.
+
+Errors:
+- `400` invalid IP address
+- `409` zone record conflict
+
+### GET `/api/v1/services`
+
+Returns `200 OK` with a list of every service group across all zones.
+
+Each group includes its current instances.
+
+```bash
+curl -s "$BASE/api/v1/services" -H "Authorization: Bearer $TOKEN"
 ```
 
-### GET /api/v1/zones/{zone}/services/{name}
+```json
+{
+  "services": [
+    {
+      "name": "web",
+      "zone": "example.com",
+      "domain": "web.example.com",
+      "instances": [ ]
+    }
+  ]
+}
+```
 
-Returns `200 OK` with one service group and every instance currently registered
-under it, in the same shape as one element of the `GET /api/v1/services` list.
+### GET `/api/v1/zones/{zone}/services/{name}`
+
+Returns `200 OK` with one service group and every instance currently registered under it.
+
+The shape matches one element of the `GET /api/v1/services` list.
+
 Returns `404` if the group does not exist.
 
-### DELETE /api/v1/zones/{zone}/services/{name}/instances/{instance_id}
+```bash
+curl -s "$BASE/api/v1/zones/example.com/services/web" -H "Authorization: Bearer $TOKEN"
+```
 
-Deregisters one instance: removes it from the registry, aborts its health check
-probes, and resynchronizes the domain's DNS answer to reflect the remaining
-instances (removing the record outright if none are left). Returns
-`204 No Content`. Returns `404` if the instance does not exist.
+### DELETE `/api/v1/zones/{zone}/services/{name}/instances/{instance_id}`
+
+Deregisters one instance.
+
+This removes it from the registry, aborts its health check probes, and resynchronizes the domain's DNS answer to reflect the remaining instances. If no instances are left, the record is removed outright.
+
+Returns `204 No Content`.
+
+Returns `404` if the instance does not exist.
+
+```bash
+curl -s -X DELETE "$BASE/api/v1/zones/example.com/services/web/instances/i1" \
+  -H "Authorization: Bearer $TOKEN"
+```
 
 ## Supported record types
 
-These types are accepted by the record upsert endpoint. Content is always a human-readable string.
+These types are accepted by the record upsert endpoint.
+
+Content is always a human-readable string.
 
 | Type | Content format | Example |
 |---|---|---|

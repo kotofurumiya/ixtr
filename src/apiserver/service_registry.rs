@@ -16,6 +16,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 
 use crate::apiserver::models::{HealthCheckConfig, ProbeKind, ProbeStatus};
+use crate::dns::dns_message::RecordType;
 use crate::utils::logger::{LogLevel, LogRecord, Logger};
 
 /// A single registrant within a service group.
@@ -120,9 +121,31 @@ impl ServiceRegistry {
             .cloned()
     }
 
+    /// Reports whether any instance registered for `domain` would answer
+    /// queries of `rtype` (A or AAAA, matched by IP family). Used to reject a
+    /// zone record write that would silently clobber a service-synthesized
+    /// answer for the same (domain, type) slot.
+    pub fn contains_rtype(&self, domain: &str, rtype: RecordType) -> bool {
+        self.lock_read().get(domain).is_some_and(|g| {
+            g.instances
+                .values()
+                .any(|i| RecordType::from(i.ip) == rtype)
+        })
+    }
+
     /// Returns every group currently registered, across all domains.
     pub fn list_groups(&self) -> Vec<ServiceGroup> {
         self.lock_read().values().cloned().collect()
+    }
+
+    /// Returns every group registered under `zone`, for embedding a zone's
+    /// services alongside its records in the zone resource.
+    pub fn list_groups_for_zone(&self, zone: &str) -> Vec<ServiceGroup> {
+        self.lock_read()
+            .values()
+            .filter(|g| g.zone == zone)
+            .cloned()
+            .collect()
     }
 
     /// Removes one instance from its domain's group. Returns the removed instance,
