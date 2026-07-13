@@ -76,6 +76,10 @@ async fn register_instance<S: DnsStore, C: Clock>(
 ) -> Result<InstanceResponse, (StatusCode, Json<ErrorBody>)> {
     let domain = domain_for(zone, name);
 
+    // A service is addressed under a zone just like a record; registering the
+    // first instance in a new zone implicitly creates it, mirroring records::upsert.
+    state.zone_registry.ensure_zone(&*state.store, zone);
+
     let ip: IpAddr = match &body.ip {
         Some(s) => s.parse().map_err(|_| {
             (

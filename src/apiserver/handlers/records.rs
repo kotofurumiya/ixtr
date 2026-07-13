@@ -67,6 +67,17 @@ pub async fn upsert<S: DnsStore, C: Clock>(
         )
     })?;
 
+    // Service registrations take priority over a later zone record: reject
+    // rather than silently overwriting the DNS answer they synthesize.
+    if state.dns_sync.registry.contains_rtype(&fqdn, parsed_rtype) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorBody::new(
+                "a service is already registered for this domain and type",
+            )),
+        ));
+    }
+
     // Build one DnsResourceRecord per content entry.
     let fqdn_domain = Domain::new(&fqdn);
     let answers: Vec<DnsResourceRecord> = body

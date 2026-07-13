@@ -16,6 +16,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 
 use crate::apiserver::models::{HealthCheckConfig, ProbeKind, ProbeStatus};
+use crate::dns::dns_message::RecordType;
 use crate::utils::logger::{LogLevel, LogRecord, Logger};
 
 /// A single registrant within a service group.
@@ -118,6 +119,18 @@ impl ServiceRegistry {
             .get(domain)
             .and_then(|g| g.instances.get(instance_id))
             .cloned()
+    }
+
+    /// Reports whether any instance registered for `domain` would answer
+    /// queries of `rtype` (A or AAAA, matched by IP family). Used to reject a
+    /// zone record write that would silently clobber a service-synthesized
+    /// answer for the same (domain, type) slot.
+    pub fn contains_rtype(&self, domain: &str, rtype: RecordType) -> bool {
+        self.lock_read().get(domain).is_some_and(|g| {
+            g.instances
+                .values()
+                .any(|i| RecordType::from(i.ip) == rtype)
+        })
     }
 
     /// Returns every group currently registered, across all domains.
