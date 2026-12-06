@@ -19,6 +19,7 @@ use crate::dns::dns_message::{
 use crate::dns::dnssec::chain::{DnssecTraverser, extract_signer_zone};
 use crate::dns::dnssec::validator::DnssecValidator;
 use crate::dns::dnssec::{DnssecChainData, NoopDnssecValidator, ValidationState};
+use crate::dns::locally_served::is_locally_served;
 use crate::dns::resolver::Resolve;
 use crate::server::context::AppContext;
 use crate::server::dns_metrics::{
@@ -551,6 +552,13 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
                 soa: self.zone_registry.soa_rr(zone),
                 elapsed_secs: 0,
             };
+        }
+
+        // Special-use zones such as resolver.arpa describe this server itself, so
+        // they are answered here in every mode and never forwarded. An operator who
+        // registers such a zone explicitly is served from it by the branch above.
+        if is_locally_served(&qname) {
+            return LookupResult::Nodata { soa: None };
         }
 
         if self.handler.has_resolver() {
@@ -1549,5 +1557,72 @@ mod tests {
             ),
             "fetch_chain must run for a CD=0 query"
         );
+    }
+
+    fn build_svcb_query(id: u16, domain: &str) -> Vec<u8> {
+        let name = Domain::new(domain);
+        let question = DnsQuestion {
+            size: name.wire_len() + 4,
+            name,
+            record_type: RecordType::SVCB,
+            record_class: RecordClass::IN,
+        };
+        let mut header = DnsHeader::new();
+        header.id = id;
+        header.question_count = 1;
+        DnsMessage {
+            header,
+            questions: vec![question],
+            answers: vec![],
+            authority: vec![],
+            additional: vec![],
+        }
+        .to_bytes()
+    }
+
+    /// Asserts that `resp` is NODATA: NOERROR with an empty answer section.
+    fn assert_nodata(resp: &[u8]) {
+        assert_eq!(resp[3] & 0x0F, 0, "RCODE must be NOERROR");
+        let an_count = u16::from_be_bytes([resp[6], resp[7]]);
+        assert_eq!(an_count, 0, "answer section must be empty");
+    }
+
+    #[tokio::test]
+    async fn ddr_query_is_not_forwarded_upstream() {
+        // The upstream would advertise its own Designated Resolver. Relaying that
+        // lets clients bypass this server, so the upstream answer must not surface.
+        let domain = "_dns.resolver.arpa";
+        let upstream = fake_upstream_response(domain, RecordType::SVCB, false);
+        let p = make_processor_with_resolver_and_validator(upstream, Arc::new(NoopDnssecValidator));
+
+        let result = p
+            .process_query(&build_svcb_query(0x0D01, domain), Transport::Udp, &peer())
+            .await;
+        let QueryResult::Response(resp) = result else {
+            panic!("expected Response");
+        };
+        assert_nodata(&resp);
+        assert!(
+            matches!(p.store.lookup(domain, RecordType::SVCB), LookupResult::Miss),
+            "nothing from upstream may be cached for resolver.arpa"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolver_arpa_subdomain_is_nodata_without_resolver() {
+        // A non-recursive server would otherwise answer NXDOMAIN; RFC 9462 §4
+        // asks for NODATA anywhere in the zone.
+        let p = make_processor();
+        let result = p
+            .process_query(
+                &build_query(0x0D02, "x._dns.Resolver.ARPA"),
+                Transport::Udp,
+                &peer(),
+            )
+            .await;
+        let QueryResult::Response(resp) = result else {
+            panic!("expected Response");
+        };
+        assert_nodata(&resp);
     }
 }
