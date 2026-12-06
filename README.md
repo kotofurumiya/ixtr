@@ -253,6 +253,7 @@ MIT - see [LICENSE](LICENSE).
 - [RFC 8624 - Algorithm Implementation Requirements and Usage Guidance for DNSSEC](https://datatracker.ietf.org/doc/html/rfc8624)
 - [RFC 8945 - Secret Key Transaction Authentication for DNS (TSIG)](https://datatracker.ietf.org/doc/html/rfc8945)
 - [RFC 9250 - DNS over Dedicated QUIC Connections](https://datatracker.ietf.org/doc/html/rfc9250)
+- [RFC 9462 - Discovery of Designated Resolvers](https://datatracker.ietf.org/doc/html/rfc9462)
 - [RFC 9499 - DNS Terminology](https://datatracker.ietf.org/doc/html/rfc9499)
 - [RFC 9609 - Initializing a DNS Resolver with Priming Queries](https://datatracker.ietf.org/doc/html/rfc9609)
 - [RFC 9904 - Algorithm Implementation Requirements and Usage Guidance for DNSSEC](https://datatracker.ietf.org/doc/html/rfc9904)
