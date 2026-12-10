@@ -13,6 +13,7 @@ use super::transport::DnsTransport;
 use crate::dns::dns_message::ResponseCode;
 use crate::dns::dns_message::wire::RawDnsWire;
 use crate::utils::backoff::ExponentialBackoff;
+use crate::utils::time::{Clock, RealClock};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -47,14 +48,17 @@ pub enum ForwardingResolverError {
 /// Identical in-flight queries are coalesced: when multiple clients simultaneously
 /// request the same uncached domain, only one upstream query is sent and all
 /// callers receive the same result (thundering-herd protection).
-pub struct ForwardingResolver {
+///
+/// Remembered failures expire on the timeline of clock `C`, while the
+/// upstream timeout always runs on tokio's timer.
+pub struct ForwardingResolver<C: Clock = RealClock> {
     upstreams: Vec<SocketAddr>,
     transport: DnsTransport,
     /// Shared across all threads; deduplicates concurrent identical queries.
-    inflight: Arc<InflightTracker>,
+    inflight: Arc<InflightTracker<C>>,
 }
 
-impl ForwardingResolver {
+impl ForwardingResolver<RealClock> {
     /// Creates a resolver that will race all `upstreams` simultaneously.
     ///
     /// `pool_size_per_thread` is capped so that `per_thread × total_threads`
@@ -79,7 +83,9 @@ impl ForwardingResolver {
             inflight: Arc::new(InflightTracker::default()),
         }
     }
+}
 
+impl<C: Clock> ForwardingResolver<C> {
     /// Sets how long each upstream exchange waits for a reply.
     pub fn with_upstream_timeout(mut self, timeout: Duration) -> Self {
         self.transport.timeout = timeout;
@@ -90,9 +96,21 @@ impl ForwardingResolver {
     /// SERVFAIL without being sent upstream again (RFC 9520 §3.2). The delay
     /// grows with each consecutive failure of the same query.
     pub fn with_failure_backoff(self, failure_backoff: ExponentialBackoff) -> Self {
+        let clock = self.inflight.clock();
         Self {
-            inflight: Arc::new(InflightTracker::new(failure_backoff)),
+            inflight: Arc::new(InflightTracker::with_clock(failure_backoff, clock)),
             ..self
+        }
+    }
+
+    /// Replaces the clock that times remembered failures. The upstream
+    /// timeout keeps running on tokio's timer.
+    pub fn with_clock<D: Clock>(self, clock: Arc<D>) -> ForwardingResolver<D> {
+        let failure_backoff = self.inflight.failure_backoff();
+        ForwardingResolver {
+            upstreams: self.upstreams,
+            transport: self.transport,
+            inflight: Arc::new(InflightTracker::with_clock(failure_backoff, clock)),
         }
     }
 
@@ -137,7 +155,7 @@ impl ForwardingResolver {
     }
 }
 
-impl Resolve for ForwardingResolver {
+impl<C: Clock> Resolve for ForwardingResolver<C> {
     async fn forward(&self, request: &[u8]) -> super::ResolveResult {
         self.forward_inner(request)
             .await

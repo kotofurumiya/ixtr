@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
-use tokio::time::Instant;
 
 use crate::dns::dns_message::wire::RawDnsWire;
 use crate::utils::backoff::ExponentialBackoff;
+use crate::utils::time::{Clock, RealClock};
 
 /// Key for deduplicating in-flight upstream queries and remembering their
 /// failures: (lowercase domain, qtype and qclass wire codes). Queries that
@@ -80,9 +80,12 @@ enum Slot {
 /// with each consecutive failure of the same key. A retry counts as
 /// consecutive when it starts within the backoff's maximum delay of the
 /// previous failure expiring; a key that rests longer starts over.
-pub struct InflightTracker {
+///
+/// Failure expiry is measured on the injected clock's monotonic timeline.
+pub struct InflightTracker<C: Clock = RealClock> {
     map: Mutex<HashMap<CoalesceKey, Slot>>,
     failure_backoff: ExponentialBackoff,
+    clock: Arc<C>,
 }
 
 pub enum CoalesceRole {
@@ -95,14 +98,33 @@ pub enum CoalesceRole {
     RecentlyFailed,
 }
 
-impl InflightTracker {
+impl InflightTracker<RealClock> {
     /// Creates a tracker that remembers failed queries for delays taken from
     /// `failure_backoff`.
     pub fn new(failure_backoff: ExponentialBackoff) -> Self {
+        Self::with_clock(failure_backoff, Arc::new(RealClock))
+    }
+}
+
+impl<C: Clock> InflightTracker<C> {
+    /// Creates a tracker like [`InflightTracker::new`] that reads the time
+    /// from `clock`.
+    pub fn with_clock(failure_backoff: ExponentialBackoff, clock: Arc<C>) -> Self {
         Self {
             map: Mutex::new(HashMap::new()),
             failure_backoff,
+            clock,
         }
+    }
+
+    /// Returns the schedule failed queries are remembered for.
+    pub fn failure_backoff(&self) -> ExponentialBackoff {
+        self.failure_backoff
+    }
+
+    /// Returns the clock failures are timed with.
+    pub fn clock(&self) -> Arc<C> {
+        Arc::clone(&self.clock)
     }
 
     /// Registers interest in `key`.
@@ -114,7 +136,7 @@ impl InflightTracker {
     /// receive the result even if the leader completes immediately.
     pub fn register(&self, key: CoalesceKey) -> CoalesceRole {
         let mut map = self.map.lock().unwrap();
-        let now = Instant::now();
+        let now = self.clock.now_monotonic();
         match map.entry(key) {
             Entry::Occupied(mut e) => match *e.get() {
                 Slot::InFlight { ref tx, .. } => CoalesceRole::Follower(tx.subscribe()),
@@ -154,8 +176,9 @@ impl InflightTracker {
             };
             if result.is_none() {
                 let failures = prior_failures.saturating_add(1);
-                let until = Instant::now() + self.failure_backoff.delay(failures);
-                Self::record_failure(&mut map, key, Slot::Failed { until, failures });
+                let now = self.clock.now_monotonic();
+                let until = now + self.failure_backoff.delay(failures);
+                Self::record_failure(&mut map, key, Slot::Failed { until, failures }, now);
             }
             tx
         };
@@ -165,12 +188,16 @@ impl InflightTracker {
         }
     }
 
-    /// Stores the `failed` slot for `key`. Expired failures are swept only
-    /// once the map reaches `MAX_RECENT_FAILURES` entries, and a failure that
-    /// still finds the map full goes unrecorded.
-    fn record_failure(map: &mut HashMap<CoalesceKey, Slot>, key: &CoalesceKey, failed: Slot) {
+    /// Stores the `failed` slot for `key`. Failures expired at `now` are
+    /// swept only once the map reaches `MAX_RECENT_FAILURES` entries, and a
+    /// failure that still finds the map full goes unrecorded.
+    fn record_failure(
+        map: &mut HashMap<CoalesceKey, Slot>,
+        key: &CoalesceKey,
+        failed: Slot,
+        now: Instant,
+    ) {
         if map.len() >= MAX_RECENT_FAILURES {
-            let now = Instant::now();
             map.retain(|_, slot| !matches!(slot, Slot::Failed { until, .. } if *until <= now));
             if map.len() >= MAX_RECENT_FAILURES {
                 return;
@@ -189,6 +216,16 @@ impl Default for InflightTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::time::FakeClock;
+
+    /// Returns a tracker on a fake clock, and that clock for moving time.
+    fn tracker_on_fake_clock(
+        backoff: ExponentialBackoff,
+    ) -> (InflightTracker<FakeClock>, FakeClock) {
+        let clock = FakeClock::new(0);
+        let tracker = InflightTracker::with_clock(backoff, Arc::new(clock.clone()));
+        (tracker, clock)
+    }
 
     #[tokio::test]
     async fn leader_broadcasts_result_to_follower() {
@@ -271,45 +308,51 @@ mod tests {
     }
 
     /// Runs one upstream attempt for `key` as leader and reports it failed.
-    fn fail_once(tracker: &InflightTracker, key: &CoalesceKey) {
+    fn fail_once(tracker: &InflightTracker<FakeClock>, key: &CoalesceKey) {
         let CoalesceRole::Leader = tracker.register(key.clone()) else {
             panic!("caller must be leader");
         };
         tracker.complete(key, None);
     }
 
-    /// Asserts the failure of `key` is remembered for exactly `delay` from now.
-    async fn assert_remembered_for(tracker: &InflightTracker, key: &CoalesceKey, delay: Duration) {
-        tokio::time::advance(delay - Duration::from_millis(1)).await;
+    /// Asserts the failure of `key` is remembered for exactly `delay` from
+    /// now, leaving `clock` at the moment it expires.
+    fn assert_remembered_for(
+        tracker: &InflightTracker<FakeClock>,
+        clock: &FakeClock,
+        key: &CoalesceKey,
+        delay: Duration,
+    ) {
+        clock.advance(delay - Duration::from_millis(1));
         assert!(matches!(
             tracker.register(key.clone()),
             CoalesceRole::RecentlyFailed
         ));
-        tokio::time::advance(Duration::from_millis(1)).await;
+        clock.advance(Duration::from_millis(1));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn consecutive_failures_back_off() {
+    #[test]
+    fn consecutive_failures_back_off() {
         let backoff = ExponentialBackoff::new(Duration::from_secs(2), Duration::from_secs(8));
-        let tracker = InflightTracker::new(backoff);
+        let (tracker, clock) = tracker_on_fake_clock(backoff);
         let key = down_key();
 
         for failures in 1..=4 {
             fail_once(&tracker, &key);
-            assert_remembered_for(&tracker, &key, backoff.delay(failures)).await;
+            assert_remembered_for(&tracker, &clock, &key, backoff.delay(failures));
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn success_resets_the_backoff() {
+    #[test]
+    fn success_resets_the_backoff() {
         let backoff = ExponentialBackoff::new(Duration::from_secs(2), Duration::from_secs(8));
-        let tracker = InflightTracker::new(backoff);
+        let (tracker, clock) = tracker_on_fake_clock(backoff);
         let key = down_key();
 
         fail_once(&tracker, &key);
-        assert_remembered_for(&tracker, &key, backoff.delay(1)).await;
+        assert_remembered_for(&tracker, &clock, &key, backoff.delay(1));
         fail_once(&tracker, &key);
-        assert_remembered_for(&tracker, &key, backoff.delay(2)).await;
+        assert_remembered_for(&tracker, &clock, &key, backoff.delay(2));
 
         let CoalesceRole::Leader = tracker.register(key.clone()) else {
             panic!();
@@ -317,27 +360,27 @@ mod tests {
         tracker.complete(&key, Some(Arc::new(vec![1])));
 
         fail_once(&tracker, &key);
-        assert_remembered_for(&tracker, &key, backoff.delay(1)).await;
+        assert_remembered_for(&tracker, &clock, &key, backoff.delay(1));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn rested_key_starts_the_backoff_over() {
+    #[test]
+    fn rested_key_starts_the_backoff_over() {
         let backoff = ExponentialBackoff::new(Duration::from_secs(2), Duration::from_secs(8));
-        let tracker = InflightTracker::new(backoff);
+        let (tracker, clock) = tracker_on_fake_clock(backoff);
         let key = down_key();
 
         fail_once(&tracker, &key);
-        assert_remembered_for(&tracker, &key, backoff.delay(1)).await;
+        assert_remembered_for(&tracker, &clock, &key, backoff.delay(1));
         // Unqueried for the backoff's maximum after the failure expired.
-        tokio::time::advance(backoff.max()).await;
+        clock.advance(backoff.max());
 
         fail_once(&tracker, &key);
-        assert_remembered_for(&tracker, &key, backoff.delay(1)).await;
+        assert_remembered_for(&tracker, &clock, &key, backoff.delay(1));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn failure_of_one_key_does_not_affect_another() {
-        let tracker = InflightTracker::default();
+    #[test]
+    fn failure_of_one_key_does_not_affect_another() {
+        let tracker = tracker_on_fake_clock(DEFAULT_FAILURE_BACKOFF).0;
         let failed = down_key();
         let other = CoalesceKey {
             qtype: 28u16,
@@ -352,9 +395,9 @@ mod tests {
         assert!(matches!(tracker.register(other), CoalesceRole::Leader));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn failures_beyond_the_bound_are_not_recorded() {
-        let tracker = InflightTracker::default();
+    #[test]
+    fn failures_beyond_the_bound_are_not_recorded() {
+        let tracker = tracker_on_fake_clock(DEFAULT_FAILURE_BACKOFF).0;
         let key = |i: usize| CoalesceKey {
             name: format!("n{i}.example"),
             qtype: 1u16,
