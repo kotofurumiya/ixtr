@@ -5,7 +5,8 @@
 //!
 //! RFC 9520 §3.2 requires a resolver to cache resolution failures, for at
 //! least 1 second and at most 5 minutes, and to send no query for a cached
-//! failure until the entry expires. §2 counts timeouts and unreachable
+//! failure until the entry expires. Persistent failures should be cached for
+//! longer each time, up to the maximum. §2 counts timeouts and unreachable
 //! servers among resolution failures.
 //!
 //! ## What is tested here
@@ -16,14 +17,13 @@
 //! - After the first query times out, the same query fails at once and sends
 //!   nothing upstream while the failure is cached.
 //! - Once the failure expires, the query goes upstream again.
+//! - A second consecutive failure is cached for twice as long as the first.
 //!
 //! ## Known limitations
 //!
 //! - Only transport-level failures (timeouts, unusable replies) are cached. A
 //!   SERVFAIL or REFUSED reply from every upstream is passed to the client and
 //!   not cached.
-//! - The failure duration is fixed per resolver; there is no backoff for
-//!   persistent failures (RFC 9520 §3.2, SHOULD).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -32,10 +32,13 @@ use std::time::Duration;
 
 use ixtr::dns::dns_message::{DnsMessage, RecordType};
 use ixtr::dns::resolver::{ForwardingResolver, Resolve};
+use ixtr::utils::backoff::ExponentialBackoff;
 use tokio::net::UdpSocket;
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_millis(100);
-const FAILURE_TTL: Duration = Duration::from_secs(1);
+const FIRST_FAILURE_TTL: Duration = Duration::from_millis(300);
+const FAILURE_BACKOFF: ExponentialBackoff =
+    ExponentialBackoff::new(FIRST_FAILURE_TTL, Duration::from_secs(5));
 
 /// Spawns a UDP upstream that counts the queries it receives and answers none.
 async fn spawn_silent_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
@@ -55,7 +58,7 @@ async fn spawn_silent_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
 fn resolver_for(upstream: SocketAddr) -> ForwardingResolver {
     ForwardingResolver::new(vec![upstream], 1, usize::MAX, 1)
         .with_upstream_timeout(UPSTREAM_TIMEOUT)
-        .with_failure_ttl(FAILURE_TTL)
+        .with_failure_backoff(FAILURE_BACKOFF)
 }
 
 /// Spec: RFC 9520 §3.2: no outgoing query for a cached failure.
@@ -94,8 +97,37 @@ async fn rfc9520_failure_expires_and_query_is_retried() {
     let query = DnsMessage::query(1, "retry.test", RecordType::A).to_bytes();
 
     assert!(resolver.forward(&query).await.is_err());
-    tokio::time::sleep(FAILURE_TTL).await;
+    tokio::time::sleep(FIRST_FAILURE_TTL).await;
     assert!(resolver.forward(&query).await.is_err());
 
     assert_eq!(received.load(Ordering::SeqCst), 2);
+}
+
+/// Spec: RFC 9520 §3.2: backoff for persistent failures.
+/// Verifies:
+/// - After a second consecutive failure, the query is still held back once
+///   the first failure's duration has passed.
+/// - It goes upstream again once the doubled duration has passed.
+#[tokio::test]
+async fn rfc9520_persistent_failure_backs_off() {
+    let (upstream, received) = spawn_silent_upstream().await;
+    let resolver = resolver_for(upstream);
+    let query = DnsMessage::query(1, "persistent.test", RecordType::A).to_bytes();
+
+    assert!(resolver.forward(&query).await.is_err());
+    tokio::time::sleep(FIRST_FAILURE_TTL).await;
+    assert!(resolver.forward(&query).await.is_err());
+    assert_eq!(received.load(Ordering::SeqCst), 2);
+
+    tokio::time::sleep(FIRST_FAILURE_TTL).await;
+    assert!(resolver.forward(&query).await.is_err());
+    assert_eq!(
+        received.load(Ordering::SeqCst),
+        2,
+        "the second failure must be cached for longer than the first"
+    );
+
+    tokio::time::sleep(FIRST_FAILURE_TTL).await;
+    assert!(resolver.forward(&query).await.is_err());
+    assert_eq!(received.load(Ordering::SeqCst), 3);
 }

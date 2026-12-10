@@ -14,6 +14,7 @@ use super::Resolve;
 use super::inflight::{CoalesceKey, CoalesceRole, InflightTracker};
 use super::root_hints::{RootHintStore, store_with_addrs};
 use super::transport::DnsTransport;
+use crate::utils::backoff::ExponentialBackoff;
 
 const DEFAULT_MAX_HOPS: u8 = 16;
 
@@ -86,11 +87,12 @@ impl IterativeResolver {
         self
     }
 
-    /// Sets how long a query whose resolution failed is answered with
-    /// SERVFAIL without being resolved again (RFC 9520 §3.2).
-    pub fn with_failure_ttl(self, failure_ttl: Duration) -> Self {
+    /// Sets the schedule for how long a query whose resolution failed is answered with
+    /// SERVFAIL without being resolved again (RFC 9520 §3.2). The delay
+    /// grows with each consecutive failure of the same query.
+    pub fn with_failure_backoff(self, failure_backoff: ExponentialBackoff) -> Self {
         Self {
-            inflight: Arc::new(InflightTracker::new(failure_ttl)),
+            inflight: Arc::new(InflightTracker::new(failure_backoff)),
             ..self
         }
     }

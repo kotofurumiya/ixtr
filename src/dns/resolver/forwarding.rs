@@ -12,6 +12,7 @@ use super::inflight::{CoalesceKey, CoalesceRole, InflightTracker};
 use super::transport::DnsTransport;
 use crate::dns::dns_message::ResponseCode;
 use crate::dns::dns_message::wire::RawDnsWire;
+use crate::utils::backoff::ExponentialBackoff;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -85,11 +86,12 @@ impl ForwardingResolver {
         self
     }
 
-    /// Sets how long a query that failed at every upstream is answered with
-    /// SERVFAIL without being sent upstream again (RFC 9520 §3.2).
-    pub fn with_failure_ttl(self, failure_ttl: Duration) -> Self {
+    /// Sets the schedule for how long a query that failed at every upstream is answered with
+    /// SERVFAIL without being sent upstream again (RFC 9520 §3.2). The delay
+    /// grows with each consecutive failure of the same query.
+    pub fn with_failure_backoff(self, failure_backoff: ExponentialBackoff) -> Self {
         Self {
-            inflight: Arc::new(InflightTracker::new(failure_ttl)),
+            inflight: Arc::new(InflightTracker::new(failure_backoff)),
             ..self
         }
     }
