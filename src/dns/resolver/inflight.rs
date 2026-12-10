@@ -6,13 +6,17 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 
+use crate::dns::dns_message::wire::RawDnsWire;
 use crate::utils::backoff::ExponentialBackoff;
 
-/// Key for deduplicating in-flight upstream queries: (lowercase domain, qtype wire code).
+/// Key for deduplicating in-flight upstream queries and remembering their
+/// failures: (lowercase domain, qtype and qclass wire codes). Queries that
+/// differ in any of these get different answers, so they never share one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CoalesceKey {
     pub name: String,
     pub qtype: u16,
+    pub qclass: u16,
 }
 
 impl CoalesceKey {
@@ -20,13 +24,18 @@ impl CoalesceKey {
     ///
     /// Returns `None` if the wire is malformed or contains no questions.
     pub fn from_wire(raw: &[u8]) -> Option<Self> {
-        let raw_wire = crate::dns::dns_message::wire::RawDnsWire::from_bytes(raw.to_vec());
+        let raw_wire = RawDnsWire::from_bytes(raw.to_vec());
         // Use get_qname_str() to decode the wire-format QNAME into a human-readable
         // domain string. get_qname() returns raw wire bytes (length-prefixed labels),
         // which when treated as a string produce garbage keys like "\x04host\x04..." .
         let name = raw_wire.get_qname_str()?.to_lowercase();
         let qtype = raw_wire.get_qtype()?;
-        Some(Self { name, qtype })
+        let qclass = RawDnsWire::qclass(raw)?;
+        Some(Self {
+            name,
+            qtype,
+            qclass,
+        })
     }
 }
 
@@ -187,6 +196,7 @@ mod tests {
         let key = CoalesceKey {
             name: "example.com".to_string(),
             qtype: 1u16,
+            qclass: 1,
         };
 
         let CoalesceRole::Leader = tracker.register(key.clone()) else {
@@ -212,6 +222,7 @@ mod tests {
         let key = CoalesceKey {
             name: "fail.example".to_string(),
             qtype: 28u16,
+            qclass: 1,
         };
 
         let CoalesceRole::Leader = tracker.register(key.clone()) else {
@@ -236,6 +247,7 @@ mod tests {
         let key = CoalesceKey {
             name: "example.com".to_string(),
             qtype: 1u16,
+            qclass: 1,
         };
 
         let CoalesceRole::Leader = tracker.register(key.clone()) else {
@@ -254,6 +266,7 @@ mod tests {
         CoalesceKey {
             name: "down.example".to_string(),
             qtype: 1u16,
+            qclass: 1,
         }
     }
 
@@ -345,6 +358,7 @@ mod tests {
         let key = |i: usize| CoalesceKey {
             name: format!("n{i}.example"),
             qtype: 1u16,
+            qclass: 1,
         };
         for i in 0..=MAX_RECENT_FAILURES {
             let CoalesceRole::Leader = tracker.register(key(i)) else {
@@ -361,5 +375,26 @@ mod tests {
             tracker.register(key(MAX_RECENT_FAILURES)),
             CoalesceRole::Leader
         ));
+    }
+
+    #[test]
+    fn key_distinguishes_query_classes() {
+        let mut query = crate::dns::dns_message::DnsMessage::query(
+            1,
+            "Coal.Test",
+            crate::dns::dns_message::RecordType::A,
+        )
+        .to_bytes();
+        let internet = CoalesceKey::from_wire(&query).unwrap();
+        let qclass_low = query.len() - 1;
+        query[qclass_low] = 3; // CH
+        let chaos = CoalesceKey::from_wire(&query).unwrap();
+
+        assert_eq!(
+            (internet.name.as_str(), internet.qtype, internet.qclass),
+            ("coal.test", 1, 1)
+        );
+        assert_eq!(chaos.qclass, 3);
+        assert_ne!(internet, chaos);
     }
 }

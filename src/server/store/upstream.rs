@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::dns::dns_message::{
-    DnsMessage, DnsQuestion, RecordType, ResponseCode, wire::RawDnsWire,
+    DnsMessage, DnsQuestion, MAX_TTL, RecordType, ResponseCode, wire::RawDnsWire,
 };
 use crate::dns::dnssec::ValidationState;
 
@@ -32,11 +32,7 @@ const MAX_NEGATIVE_RETENTION_SECS: u32 = 10_800;
 /// TTL is an unsigned value of at most 2^31 - 1), and any other TTL is capped
 /// at `max_secs`.
 fn retention_secs(ttl: u32, max_secs: u32) -> u32 {
-    if ttl > i32::MAX as u32 {
-        0
-    } else {
-        ttl.min(max_secs)
-    }
+    if ttl > MAX_TTL { 0 } else { ttl.min(max_secs) }
 }
 
 /// Error returned by [`write_upstream_to_cache`].
@@ -91,7 +87,9 @@ pub fn write_upstream_to_cache<S: DnsStore>(
             .iter()
             .zip(orig_questions.iter())
             .any(|(up_q, orig_q)| {
-                up_q.name != orig_q.name || up_q.record_type != orig_q.record_type
+                up_q.name != orig_q.name
+                    || up_q.record_type != orig_q.record_type
+                    || up_q.record_class != orig_q.record_class
             })
     {
         return Err(StoreWriteError::QuestionMismatch {
