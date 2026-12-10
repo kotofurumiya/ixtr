@@ -24,7 +24,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::container::DoubleBuffer;
+use super::container::{DoubleBuffer, Replace};
 use super::message_sink::{Capacity, MessageHandler, MessageSender, MessageSink, OverflowPolicy};
 
 /// How often the background task republishes its live state into the
@@ -563,7 +563,7 @@ impl MetricsCollector {
             gauges,
             histograms,
         };
-        self.snapshot.write_fn(move |current| *current = snapshot);
+        self.snapshot.write(Replace(snapshot));
     }
 }
 
