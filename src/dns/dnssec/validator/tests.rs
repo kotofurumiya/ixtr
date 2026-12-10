@@ -337,8 +337,9 @@ fn nsec3_match_without_ds_bit_is_insecure() {
     let world = Hierarchy::new();
     let mut chain = world.chain();
     let proof = world.com.nsec3(
-        &hashed("example.com"),
+        &hashed("example.com", 0),
         &[0xff; 20],
+        0,
         false,
         &[RecordType::NS],
     );
@@ -357,15 +358,21 @@ fn nsec3_match_without_ds_bit_is_insecure() {
 }
 
 /// Returns com's closest encloser proof for `example.com`: an NSEC3 matching
-/// the apex and one covering every other hash, with the given Opt-Out flag.
-fn nsec3_closest_encloser_proof(world: &Hierarchy, opt_out: bool) -> Vec<u8> {
+/// the apex and one covering every other hash, with the given Opt-Out flag
+/// and iteration count.
+fn nsec3_closest_encloser_proof(world: &Hierarchy, opt_out: bool, iterations: u16) -> Vec<u8> {
     let mut authority = world.com.nsec3(
-        &hashed("com"),
+        &hashed("com", iterations),
         &[0xff; 20],
+        iterations,
         false,
         &[RecordType::NS, RecordType::SOA, RecordType::DNSKEY],
     );
-    authority.extend(world.com.nsec3(&[0x00; 20], &[0xff; 20], opt_out, &[]));
+    authority.extend(
+        world
+            .com
+            .nsec3(&[0x00; 20], &[0xff; 20], iterations, opt_out, &[]),
+    );
     nodata(authority)
 }
 
@@ -375,7 +382,7 @@ fn nsec3_opt_out_span_over_delegation_is_insecure() {
     let mut chain = world.chain();
     chain.ds_wires.insert(
         "example.com".to_string(),
-        nsec3_closest_encloser_proof(&world, true),
+        nsec3_closest_encloser_proof(&world, true, 0),
     );
     let state = validate(
         &world,
@@ -394,7 +401,7 @@ fn nsec3_span_without_opt_out_is_bogus() {
     let mut chain = world.chain();
     chain.ds_wires.insert(
         "example.com".to_string(),
-        nsec3_closest_encloser_proof(&world, false),
+        nsec3_closest_encloser_proof(&world, false, 0),
     );
     let state = validate(
         &world,
@@ -569,17 +576,22 @@ fn chain_with_ds(world: &Hierarchy, name: &str, response: &[u8]) -> DnssecChainD
 
 /// Returns `example.com`'s NSEC3 records for a zone holding only its apex:
 /// one matching the apex and one whose span covers every other hash.
-fn apex_only_nsec3(world: &Hierarchy, opt_out: bool) -> Vec<DnsResourceRecord> {
-    let apex = hashed("example.com");
+fn apex_only_nsec3(world: &Hierarchy, opt_out: bool, iterations: u16) -> Vec<DnsResourceRecord> {
+    let apex = hashed("example.com", iterations);
     let mut after_apex = apex.clone();
     *after_apex.last_mut().expect("hash is not empty") += 1;
     let mut records = world.example.nsec3(
         &apex,
         &after_apex,
+        iterations,
         false,
         &[RecordType::NS, RecordType::SOA, RecordType::DNSKEY],
     );
-    records.extend(world.example.nsec3(&after_apex, &apex, opt_out, &[]));
+    records.extend(
+        world
+            .example
+            .nsec3(&after_apex, &apex, iterations, opt_out, &[]),
+    );
     records
 }
 
@@ -766,7 +778,7 @@ fn nsec_at_a_dname_cannot_deny_names_below_it() {
 #[test]
 fn nxdomain_with_nsec3_closest_encloser_proof_is_secure() {
     let world = Hierarchy::new();
-    let answer = nxdomain(apex_only_nsec3(&world, false));
+    let answer = nxdomain(apex_only_nsec3(&world, false, 0));
     let chain = chain_with_ds(&world, "nope.example.com", &answer);
     let state = validate(
         &world,
@@ -782,7 +794,7 @@ fn nxdomain_with_nsec3_closest_encloser_proof_is_secure() {
 #[test]
 fn nxdomain_inside_an_nsec3_opt_out_span_is_insecure() {
     let world = Hierarchy::new();
-    let answer = nxdomain(apex_only_nsec3(&world, true));
+    let answer = nxdomain(apex_only_nsec3(&world, true, 0));
     let chain = chain_with_ds(&world, "nope.example.com", &answer);
     let state = validate(
         &world,
@@ -833,7 +845,7 @@ fn wildcard_expansion_with_nsec3_proof_is_secure() {
     let answer = response(
         ResponseCode::NoError,
         answers,
-        apex_only_nsec3(&world, false),
+        apex_only_nsec3(&world, false, 0),
     );
     let chain = chain_with_ds(&world, "foo.example.com", &nodata(wildcard_nsec(&world)));
     let state = validate(
@@ -1119,4 +1131,105 @@ fn any_query_is_indeterminate() {
         NOW,
     );
     assert_eq!(state, ValidationState::Indeterminate);
+}
+
+/// Validates an NXDOMAIN answer for `nope.example.com` whose proof is
+/// `example.com`'s apex-only NSEC3 chain at `iterations`.
+fn validate_nsec3_nxdomain(iterations: u16) -> ValidationState {
+    let world = Hierarchy::new();
+    let answer = nxdomain(apex_only_nsec3(&world, false, iterations));
+    let chain = chain_with_ds(&world, "nope.example.com", &answer);
+    validate(
+        &world,
+        "nope.example.com",
+        RecordType::A,
+        answer,
+        &chain,
+        NOW,
+    )
+}
+
+#[test]
+fn nsec3_at_the_iteration_limit_is_checked() {
+    assert_eq!(validate_nsec3_nxdomain(150), ValidationState::Secure);
+}
+
+#[test]
+fn nsec3_above_the_iteration_limit_is_insecure() {
+    // RFC 9276 §3.2: such a zone is treated as unsigned rather than hashed.
+    assert_eq!(validate_nsec3_nxdomain(151), ValidationState::Insecure);
+}
+
+#[test]
+fn delegation_proven_by_costly_nsec3_is_insecure() {
+    let world = Hierarchy::new();
+    let mut chain = world.chain();
+    chain.ds_wires.insert(
+        "example.com".to_string(),
+        nsec3_closest_encloser_proof(&world, false, 500),
+    );
+    let state = validate(
+        &world,
+        "www.example.com",
+        RecordType::A,
+        noerror(vec![www_a()]),
+        &chain,
+        NOW,
+    );
+    assert_eq!(state, ValidationState::Insecure);
+}
+
+#[test]
+fn nsec_owned_outside_the_zone_is_ignored() {
+    // An NSEC at `com` reaching into example.com would prove `nope` and the
+    // wildcard absent, but example.com's key cannot speak for its parent's name.
+    let world = Hierarchy::new();
+    let answer = nxdomain(world.example.nsec("com", "zzz.example.com", &[]));
+    let chain = chain_with_ds(&world, "nope.example.com", &answer);
+    let state = validate(
+        &world,
+        "nope.example.com",
+        RecordType::A,
+        answer,
+        &chain,
+        NOW,
+    );
+    assert_eq!(state, ValidationState::Bogus);
+}
+
+/// Validates `www.example.com A` signed once, behind `failing` RRSIGs that
+/// name the right key but carry broken signatures.
+fn validate_behind_failing_signatures(failing: usize) -> ValidationState {
+    let world = Hierarchy::new();
+    let mut answers = world.example.signed(vec![www_a()]);
+    let rrsig = answers.pop().expect("signed RRset ends with its RRSIG");
+    let mut broken = rrsig.clone();
+    *broken.rdata.last_mut().expect("RRSIG has a signature") ^= 0xff;
+    answers.extend(std::iter::repeat_n(broken, failing));
+    answers.push(rrsig);
+    validate(
+        &world,
+        "www.example.com",
+        RecordType::A,
+        noerror(answers),
+        &world.chain_to_www(),
+        NOW,
+    )
+}
+
+#[test]
+fn signature_within_the_check_budget_verifies() {
+    assert_eq!(
+        validate_behind_failing_signatures(7),
+        ValidationState::Secure
+    );
+}
+
+#[test]
+fn signatures_past_the_check_budget_are_bogus() {
+    // CVE-2023-50387: the number of public-key operations per RRset is capped.
+    assert_eq!(
+        validate_behind_failing_signatures(8),
+        ValidationState::Bogus
+    );
 }

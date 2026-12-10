@@ -78,6 +78,9 @@ impl Delegation {
             // RFC 5155 §8.6: an Opt-Out span over the name leaves room for an
             // unsigned delegation there.
             Some(NameProof::OptOut) => Self::Unsigned,
+            // RFC 9276 §3.2: NSEC3 records too costly to check leave the zone
+            // treated as unsigned.
+            Some(NameProof::TooCostly) => Self::Unsigned,
             // A name that does not exist can still answer through a wildcard,
             // which owns no DS and so is no cut; otherwise the NOERROR answer
             // contradicts the records.

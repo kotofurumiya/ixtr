@@ -27,6 +27,9 @@ pub(super) enum NameProof<'a> {
     /// An Opt-Out NSEC3 covers the name's next closer name, so an unsigned
     /// delegation may exist there without any NSEC3 of its own (RFC 5155 §6).
     OptOut,
+    /// The zone's NSEC3 records cost more hashing than this validator spends,
+    /// so the zone is treated as unsigned (RFC 9276 §3.2).
+    TooCostly,
 }
 
 /// What the denial records say about the wildcard at a closest encloser.
@@ -45,49 +48,55 @@ pub(super) struct DenialRecords<'a> {
     /// Canonical wire form of the zone apex.
     zone: Vec<u8>,
     nsec: Vec<VerifiedNsec<'a>>,
-    nsec3: Vec<VerifiedNsec3<'a>>,
+    nsec3: Vec<Nsec3Chain<'a>>,
+    /// Whether signed NSEC3 records were set aside for exceeding
+    /// [`MAX_NSEC3_ITERATIONS`] or [`MAX_NSEC3_CHAINS`].
+    nsec3_too_costly: bool,
 }
 
 impl<'a> DenialRecords<'a> {
     /// Keeps the NSEC and NSEC3 records in `records` that `keys` signed and
     /// that verify at time `now`.
     pub(super) fn collect(records: &'a [DnsResourceRecord], keys: &ZoneKeys, now: u32) -> Self {
-        let zone = keys.zone();
         let nsec = records
             .iter()
             .filter(|rr| rr.record_type == RecordType::NSEC)
             .filter_map(|rr| {
                 let owner = rr.name.to_canonical_wire();
-                let in_zone = names_equal(&owner, zone) || is_strict_subdomain(&owner, zone);
                 let rdata = NsecRdata::from_bytes(&rr.rdata)?;
-                (in_zone && keys.verify_rrset(records, &owner, RecordType::NSEC, now))
+                keys.verify_rrset(records, &owner, RecordType::NSEC, now)
                     .then_some(VerifiedNsec { owner, rdata })
             })
             .collect();
-        let nsec3 = records
+        let mut nsec3: Vec<Nsec3Chain<'a>> = Vec::new();
+        let mut nsec3_too_costly = false;
+        for rr in records
             .iter()
             .filter(|rr| rr.record_type == RecordType::NSEC3)
-            .filter_map(|rr| {
-                let owner = rr.name.to_canonical_wire();
-                // An NSEC3 owner is exactly one hash label directly under the zone apex.
-                let (&label_len, rest) = owner.split_first()?;
-                let (label, apex) = rest.split_at_checked(label_len as usize)?;
-                if !names_equal(apex, zone) {
-                    return None;
-                }
-                let hashed_owner = decode_hashed_label(label)?;
-                let rdata = Nsec3Rdata::from_bytes(&rr.rdata)?;
-                keys.verify_rrset(records, &owner, RecordType::NSEC3, now)
-                    .then_some(VerifiedNsec3 {
-                        hashed_owner,
-                        rdata,
-                    })
-            })
-            .collect();
+        {
+            let Some(record) = VerifiedNsec3::verify(rr, records, keys, now) else {
+                continue;
+            };
+            if record.rdata.iterations > MAX_NSEC3_ITERATIONS {
+                nsec3_too_costly = true;
+                continue;
+            }
+            let chain = nsec3
+                .iter()
+                .position(|chain| chain.parameters().same_parameters(&record.rdata));
+            match chain {
+                Some(i) => nsec3[i].records.push(record),
+                None if nsec3.len() < MAX_NSEC3_CHAINS => nsec3.push(Nsec3Chain {
+                    records: vec![record],
+                }),
+                None => nsec3_too_costly = true,
+            }
+        }
         Self {
-            zone: zone.to_vec(),
+            zone: keys.zone().to_vec(),
             nsec,
             nsec3,
+            nsec3_too_costly,
         }
     }
 
@@ -96,6 +105,7 @@ impl<'a> DenialRecords<'a> {
     pub(super) fn prove(&self, name: &[u8]) -> Option<NameProof<'a>> {
         self.prove_with_nsec(name)
             .or_else(|| self.prove_with_nsec3(name))
+            .or_else(|| self.nsec3_too_costly.then_some(NameProof::TooCostly))
     }
 
     /// Judges a NXDOMAIN answer for `name`.
@@ -114,7 +124,7 @@ impl<'a> DenialRecords<'a> {
             {
                 ValidationState::Secure
             }
-            Some(NameProof::OptOut) => ValidationState::Insecure,
+            Some(NameProof::OptOut | NameProof::TooCostly) => ValidationState::Insecure,
             _ => ValidationState::Bogus,
         }
     }
@@ -140,6 +150,7 @@ impl<'a> DenialRecords<'a> {
             Some(NameProof::OptOut) if qtype == RecordType::DS => {
                 return ValidationState::Insecure;
             }
+            Some(NameProof::TooCostly) => return ValidationState::Insecure,
             Some(NameProof::OptOut) | None => false,
         };
         if proven {
@@ -201,7 +212,7 @@ impl<'a> DenialRecords<'a> {
                 let mut covering = self
                     .nsec3
                     .iter()
-                    .filter(|r| r.rdata.covers(&r.hashed_owner, next_closer))
+                    .flat_map(|chain| chain.covering(next_closer))
                     .peekable();
                 covering.peek()?;
                 return Some(if covering.any(|r| r.rdata.opt_out()) {
@@ -240,15 +251,13 @@ impl<'a> DenialRecords<'a> {
     }
 
     fn nsec3_matching(&self, name: &[u8]) -> Option<&VerifiedNsec3<'a>> {
-        self.nsec3
-            .iter()
-            .find(|r| r.rdata.matches(&r.hashed_owner, name))
+        self.nsec3.iter().find_map(|chain| chain.matching(name))
     }
 
     fn nsec3_covering(&self, name: &[u8]) -> Option<&VerifiedNsec3<'a>> {
         self.nsec3
             .iter()
-            .find(|r| r.rdata.covers(&r.hashed_owner, name))
+            .find_map(|chain| chain.covering(name).next())
     }
 }
 
@@ -293,6 +302,75 @@ struct VerifiedNsec3<'a> {
     hashed_owner: Vec<u8>,
     rdata: Nsec3Rdata<'a>,
 }
+
+impl<'a> VerifiedNsec3<'a> {
+    /// Accepts `rr` if it is an NSEC3 of the zone of `keys`, signed by it and
+    /// valid at time `now`. `records` is the section that holds its RRSIG.
+    fn verify(
+        rr: &'a DnsResourceRecord,
+        records: &[DnsResourceRecord],
+        keys: &ZoneKeys,
+        now: u32,
+    ) -> Option<Self> {
+        let owner = rr.name.to_canonical_wire();
+        // An NSEC3 owner is exactly one hash label directly under the zone apex.
+        let (&label_len, rest) = owner.split_first()?;
+        let (label, apex) = rest.split_at_checked(label_len as usize)?;
+        if !names_equal(apex, keys.zone()) {
+            return None;
+        }
+        let hashed_owner = decode_hashed_label(label)?;
+        let rdata = Nsec3Rdata::from_bytes(&rr.rdata)?;
+        keys.verify_rrset(records, &owner, RecordType::NSEC3, now)
+            .then_some(Self {
+                hashed_owner,
+                rdata,
+            })
+    }
+}
+
+/// NSEC3 records that share one hash algorithm, iteration count and salt, so
+/// a single hash of a name can be compared against all of them.
+///
+/// A zone has one chain, or two while it changes its NSEC3 parameters.
+struct Nsec3Chain<'a> {
+    /// Never empty.
+    records: Vec<VerifiedNsec3<'a>>,
+}
+
+impl<'a> Nsec3Chain<'a> {
+    fn parameters(&self) -> &Nsec3Rdata<'a> {
+        &self.records[0].rdata
+    }
+
+    /// Returns the record whose owner is the hash of `name`.
+    fn matching(&self, name: &[u8]) -> Option<&VerifiedNsec3<'a>> {
+        let hash = self.parameters().hash(name)?;
+        self.records.iter().find(|r| r.hashed_owner == hash)
+    }
+
+    /// Iterates the records whose hash range covers `name`.
+    fn covering(&self, name: &[u8]) -> impl Iterator<Item = &VerifiedNsec3<'a>> {
+        let hash = self.parameters().hash(name);
+        self.records.iter().filter(move |r| {
+            hash.as_deref()
+                .is_some_and(|hash| r.rdata.covers(&r.hashed_owner, hash))
+        })
+    }
+}
+
+/// The highest NSEC3 iteration count this validator hashes with. Each
+/// iteration is one more SHA-1 per name checked; above this, the zone is
+/// treated as unsigned (RFC 9276 §3.2). BIND and Unbound use the same limit.
+///
+/// The sender chooses the iteration count, so without this cap a single
+/// closest encloser proof can cost unbounded CPU (CVE-2023-50868).
+const MAX_NSEC3_ITERATIONS: u16 = 150;
+
+/// The most NSEC3 parameter sets one proof may use. Every extra set means
+/// hashing each name again, which bounds the same cost as
+/// `MAX_NSEC3_ITERATIONS` (CVE-2023-50868).
+const MAX_NSEC3_CHAINS: usize = 2;
 
 /// Whether a name with these types hands everything below it elsewhere: a
 /// delegation (NS without SOA) or a DNAME.

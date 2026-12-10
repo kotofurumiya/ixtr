@@ -71,19 +71,24 @@ impl<'a> Nsec3Rdata<'a> {
         self.flags & 0x01 != 0
     }
 
-    /// Whether this record's owner is the NSEC3 hash of `name_wire`.
-    pub fn matches(&self, hashed_owner: &[u8], name_wire: &[u8]) -> bool {
-        self.hash_of(name_wire).as_deref() == Some(hashed_owner)
+    /// Whether `hash`, an NSEC3 hash made with this record's parameters, falls
+    /// strictly between this record's owner hash and its next hash, which
+    /// proves that the hashed name does not exist.
+    pub fn covers(&self, hashed_owner: &[u8], hash: &[u8]) -> bool {
+        hash_covers(hash, hashed_owner, self.next_hashed_owner)
     }
 
-    /// Whether the hash of `name_wire` falls strictly between this record's owner
-    /// hash and its next hash, which proves that `name_wire` does not exist.
-    pub fn covers(&self, hashed_owner: &[u8], name_wire: &[u8]) -> bool {
-        self.hash_of(name_wire)
-            .is_some_and(|hash| hash_covers(&hash, hashed_owner, self.next_hashed_owner))
+    /// Whether `other` belongs to the same hash chain: the same algorithm,
+    /// iteration count and salt, so a name hashes the same way for both.
+    pub fn same_parameters(&self, other: &Nsec3Rdata) -> bool {
+        self.hash_algorithm == other.hash_algorithm
+            && self.iterations == other.iterations
+            && self.salt == other.salt
     }
 
-    fn hash_of(&self, name_wire: &[u8]) -> Option<Vec<u8>> {
+    /// Returns the NSEC3 hash of `name_wire` under this record's parameters,
+    /// or `None` for an unknown hash algorithm.
+    pub fn hash(&self, name_wire: &[u8]) -> Option<Vec<u8>> {
         nsec3_hash(self.hash_algorithm, self.iterations, self.salt, name_wire)
     }
 }
