@@ -26,14 +26,20 @@
 //!   poisoned data.
 //! - An upstream response with the correct question section is cached and served
 //!   to subsequent clients.
+//! - `ForwardingResolver` rejects a UDP datagram that carries the pending TXID
+//!   but is not a reply to the query: QR clear, another OPCODE, or another
+//!   question (RFC 5452 §3 lists the question section among the fields a
+//!   reply must match).
 
 use super::super::helpers;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use ixtr::dns::dns_message::{DnsMessage, RecordType, ResponseCode};
-use ixtr::dns::resolver::FakeResolver;
+use ixtr::dns::resolver::{FakeResolver, ForwardingResolver, Resolve};
 use ixtr::server::store::DnsStoreMemory;
+use tokio::net::UdpSocket;
 
 /// Spec: RFC 5452 -- anti-poisoning check on upstream response question section.
 /// Verifies:
@@ -101,4 +107,73 @@ async fn rfc5452_correct_response_accepted_and_cached() {
         ),
         "correct upstream response must be written to the cache (RFC 5452)"
     );
+}
+
+/// Spawns a UDP upstream that answers each query with the query's own bytes,
+/// QR set, then passed through `tamper`.
+async fn spawn_tampering_upstream(tamper: fn(&mut Vec<u8>)) -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 512];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+            let mut reply = buf[..n].to_vec();
+            reply[2] |= 0x80;
+            tamper(&mut reply);
+            let _ = sock.send_to(&reply, peer).await;
+        }
+    });
+    addr
+}
+
+async fn forward_through(upstream: SocketAddr, qname: &str) -> bool {
+    let resolver = ForwardingResolver::new(vec![upstream], 1, usize::MAX, 1);
+    let query = DnsMessage::query(1, qname, RecordType::A).to_bytes();
+    resolver.forward(&query).await.is_ok()
+}
+
+/// Spec: RFC 1035 §4.1.1, RFC 5452 §3: a reply must have QR set and match the query.
+/// Verifies:
+/// - An untampered echo with QR set is accepted, so the rejections below come
+///   from the tampered field alone.
+#[tokio::test]
+async fn rfc5452_matching_reply_is_accepted() {
+    let upstream = spawn_tampering_upstream(|_| {}).await;
+    assert!(forward_through(upstream, "match.test").await);
+}
+
+/// Spec: RFC 1035 §4.1.1: QR distinguishes a response from a query.
+/// Verifies:
+/// - A datagram with the pending TXID and QR clear fails the exchange.
+#[tokio::test]
+async fn rfc5452_reply_with_qr_clear_is_rejected() {
+    let upstream = spawn_tampering_upstream(|r| r[2] &= 0x7F).await;
+    assert!(!forward_through(upstream, "qr.test").await);
+}
+
+/// Spec: RFC 1035 §4.1.1: the OPCODE is copied into the response.
+/// Verifies:
+/// - A reply whose OPCODE differs from the query's fails the exchange.
+#[tokio::test]
+async fn rfc5452_reply_with_other_opcode_is_rejected() {
+    let upstream = spawn_tampering_upstream(|r| r[2] |= 9 << 3).await;
+    assert!(!forward_through(upstream, "opcode.test").await);
+}
+
+/// Spec: RFC 5452 §3: the question section of a reply must match the query.
+/// Verifies:
+/// - A reply naming another QNAME fails the exchange.
+/// - A reply carrying another QCLASS fails the exchange.
+#[tokio::test]
+async fn rfc5452_reply_with_other_question_is_rejected() {
+    // The first label of "qname.test" starts at byte 13.
+    let upstream = spawn_tampering_upstream(|r| r[13] = b'x').await;
+    assert!(!forward_through(upstream, "qname.test").await);
+
+    let upstream = spawn_tampering_upstream(|r| {
+        let qclass_low = r.len() - 1;
+        r[qclass_low] = 3;
+    })
+    .await;
+    assert!(!forward_through(upstream, "qclass.test").await);
 }
