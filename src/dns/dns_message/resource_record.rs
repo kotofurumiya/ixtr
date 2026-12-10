@@ -5,6 +5,11 @@ use crate::dns::{
     errors::DnsMessageError,
 };
 
+/// Largest valid TTL: RFC 2181 §8 defines the TTL as an unsigned value from 0
+/// to 2^31 - 1, with the top bit of the 32-bit field clear. A receiver treats a
+/// TTL with the top bit set as zero.
+pub const MAX_TTL: u32 = i32::MAX as u32;
+
 /// A single DNS resource record (RR) as it appears on the wire.
 ///
 /// One struct covers the Answer, Authority, and Additional sections; all three
