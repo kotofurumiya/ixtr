@@ -1,13 +1,18 @@
-//! RFC 1035 §4.1 -- DNS message format compliance tests.
+//! DNS message format compliance tests (RFC 1035 §4.1, RFC 9619).
 //! https://datatracker.ietf.org/doc/html/rfc1035
+//! https://datatracker.ietf.org/doc/html/rfc9619
 //!
 //! ## RFC Coverage
 //!
 //! RFC 1035 §4.1 specifies the DNS message format requirements not covered by
 //! the header-fields and TCP-framing test files:
 //!
-//! - §4.1.1: QDCOUNT (a header field) must be 1 in a standard query; a
-//!   message with QDCOUNT=0 or QDCOUNT>1 should be rejected with FORMERR.
+//! - §4.1.1: QDCOUNT (a header field) counts the entries in the question
+//!   section. A query without a question has nothing to answer, so the server
+//!   rejects QDCOUNT=0 with FORMERR.
+//! - RFC 9619 §4 updates RFC 1035: a message with OPCODE=QUERY must not carry
+//!   more than one question. The server rejects QDCOUNT>1 with FORMERR over
+//!   every transport.
 //! - §4.1.1: A response message (QR=1) arriving at the server must be rejected
 //!   (prevents reflection/loop attacks).
 //! - §4.1.1: Unknown opcodes must return NOTIMP.
@@ -21,7 +26,9 @@
 
 use super::super::helpers;
 
-use ixtr::dns::dns_message::{DnsMessage, RecordType, ResponseCode};
+use ixtr::dns::dns_message::{
+    DnsHeader, DnsMessage, DnsQuestion, Domain, RecordClass, RecordType, ResponseCode,
+};
 
 /// Spec: RFC 1035 §4.1.1 -- QDCOUNT must be exactly one in a query.
 /// Verifies:
@@ -49,6 +56,73 @@ async fn rfc1035_qdcount_zero_returns_formerr() {
         msg.header.response_code,
         ResponseCode::FormatError,
         "QDCOUNT=0 must return FORMERR (RFC 1035 §4.1.1)"
+    );
+}
+
+/// Builds a standard query whose question section holds one A question per
+/// name in `names`, with QDCOUNT set to match.
+fn query_with_questions(id: u16, names: &[&str]) -> Vec<u8> {
+    let questions: Vec<DnsQuestion> = names
+        .iter()
+        .map(|name| {
+            let name = Domain::new(*name);
+            DnsQuestion {
+                size: name.wire_len() + 4,
+                name,
+                record_type: RecordType::A,
+                record_class: RecordClass::IN,
+            }
+        })
+        .collect();
+    let mut header = DnsHeader::new();
+    header.id = id;
+    header.question_count = questions.len() as u16;
+    DnsMessage {
+        header,
+        questions,
+        answers: vec![],
+        authority: vec![],
+        additional: vec![],
+    }
+    .to_bytes()
+}
+
+/// Spec: RFC 9619 §4 -- a QUERY must not carry more than one question.
+/// Verifies:
+/// - A UDP query with QDCOUNT=2 is rejected with FORMERR.
+/// - The response keeps the query ID, so the client can match the rejection.
+#[tokio::test]
+async fn rfc9619_qdcount_two_over_udp_returns_formerr() {
+    let srv = helpers::spawn_non_recursive().await;
+
+    let query = query_with_questions(6, &["q1.example.test", "q2.example.test"]);
+    let raw = helpers::udp_query(srv.udp_addr, &query).await;
+    let msg = DnsMessage::from_bytes(&raw).unwrap();
+
+    assert_eq!(msg.header.id, 6, "the rejection must carry the query ID");
+    assert_eq!(
+        msg.header.response_code,
+        ResponseCode::FormatError,
+        "QDCOUNT=2 over UDP must return FORMERR (RFC 9619 §4)"
+    );
+}
+
+/// Spec: RFC 9619 §4 -- a QUERY must not carry more than one question.
+/// Verifies:
+/// - A TCP query with QDCOUNT=2 is rejected with FORMERR, the same as over UDP.
+#[tokio::test]
+async fn rfc9619_qdcount_two_over_tcp_returns_formerr() {
+    let srv = helpers::spawn_non_recursive().await;
+
+    let query = query_with_questions(7, &["q1.example.test", "q2.example.test"]);
+    let raw = helpers::tcp_query(srv.tcp_addr, &query).await;
+    let msg = DnsMessage::from_bytes(&raw).unwrap();
+
+    assert_eq!(msg.header.id, 7, "the rejection must carry the query ID");
+    assert_eq!(
+        msg.header.response_code,
+        ResponseCode::FormatError,
+        "QDCOUNT=2 over TCP must return FORMERR (RFC 9619 §4)"
     );
 }
 

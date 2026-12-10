@@ -14,7 +14,7 @@
 //! ### RFC 1035
 //! - dns_rfc1035_header_fields    -- ID, QR, RD, opcode, RA (§4.1.1)
 //! - dns_rfc1035_tcp_framing      -- TCP length-prefix framing (§4.2.2)
-//! - dns_rfc1035_message_format   -- QDCOUNT, QR rejection, opcode, echoed question (§4.1)
+//! - dns_rfc1035_message_format: QDCOUNT (§4.1.1, RFC 9619), QR rejection, opcode, echoed question (§4.1)
 //! - dns_rfc1035_udp_message_size -- 512-byte limit, TC bit, EDNS size override (§4.2.1)
 //! - dns_rfc1035_nxdomain_behavior -- NXDOMAIN semantics (§4.3.1)
 //! - dns_rfc1035_query_class: classes other than IN are not answered from IN data (§3.2.4)
@@ -36,6 +36,9 @@
 //!
 //! ### RFC 3596
 //! - dns_rfc3596_aaaa_records     -- AAAA record wire format (§2)
+//!
+//! ### RFC 4035, RFC 5155
+//! - dnssec_rfc4035_denial_of_existence: NSEC and NSEC3 proofs for NXDOMAIN, NODATA and wildcards (§5.4)
 //!
 //! ### RFC 4343
 //! - dns_rfc4343_case_insensitivity -- case-insensitive name comparison (§2)
@@ -192,3 +195,6 @@ mod dns_rfc9520_failure_caching;
 
 #[path = "rfc_compliance/dns_rfc1035_query_class.rs"]
 mod dns_rfc1035_query_class;
+
+#[path = "rfc_compliance/dnssec_rfc4035_denial_of_existence.rs"]
+mod dnssec_rfc4035_denial_of_existence;

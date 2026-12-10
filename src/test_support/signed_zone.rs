@@ -1,6 +1,11 @@
-//! Signed zones built at test time with real ECDSA P-256 keys, so validator tests
+//! Signed zones built at test time with real ECDSA P-256 keys, so DNSSEC tests
 //! run the production signature checks against data they fully control instead
 //! of depending on captures of public zones.
+//!
+//! Every signature is valid from [`INCEPTION`] to [`EXPIRATION`], a window that
+//! holds both the fixed [`NOW`] and the current wall-clock time. Validator unit
+//! tests pass [`NOW`] explicitly, while server-level tests rely on the
+//! production validator reading the system clock.
 
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
@@ -12,28 +17,30 @@ use crate::dns::dnssec::nsec3::nsec3_hash;
 use crate::dns::dnssec::trust_anchor::TrustAnchor;
 use crate::dns::dnssec::{Algorithm, DnskeyRdata, RrsigData};
 
-use super::zone_keys::{encode_rr_canonical, rrsig_labels};
+use crate::dns::dnssec::validator::zone_keys::{encode_rr_canonical, rrsig_labels};
 
-/// Signature inception used for every RRSIG a [`TestZone`] makes.
-pub(super) const INCEPTION: u32 = 1_000_000;
-/// Signature expiration used for every RRSIG a [`TestZone`] makes.
-pub(super) const EXPIRATION: u32 = 2_000_000;
+/// Signature inception used for every RRSIG a [`SignedZone`] makes.
+pub const INCEPTION: u32 = 1_000_000;
+/// Signature expiration used for every RRSIG a [`SignedZone`] makes. It lies
+/// decades past the current time so the production validator, which reads the
+/// system clock, accepts these signatures too.
+pub const EXPIRATION: u32 = 4_000_000_000;
 /// A validation time inside every signature's validity window.
-pub(super) const NOW: u32 = 1_500_000;
+pub const NOW: u32 = 1_500_000;
 
 /// TTL for every record the fixtures build.
 const TTL: u32 = 300;
 
 /// A zone with a single key that has both the Zone Key and SEP flags, which
 /// signs the DNSKEY RRset and the zone's data alike.
-pub(super) struct TestZone {
+pub struct SignedZone {
     name: Domain,
     key: EcdsaKeyPair,
     dnskey_rdata: Vec<u8>,
 }
 
-impl TestZone {
-    pub(super) fn new(name: &str) -> Self {
+impl SignedZone {
+    pub fn new(name: &str) -> Self {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
             .expect("key generation must succeed");
@@ -52,12 +59,12 @@ impl TestZone {
         }
     }
 
-    pub(super) fn dnskey(&self) -> DnsResourceRecord {
+    pub fn dnskey(&self) -> DnsResourceRecord {
         self.record(&self.name, RecordType::DNSKEY, self.dnskey_rdata.clone())
     }
 
     /// Returns the DS record a parent publishes for this zone (SHA-256 digest).
-    pub(super) fn ds(&self) -> DnsResourceRecord {
+    pub fn ds(&self) -> DnsResourceRecord {
         self.record(
             &self.name,
             RecordType::DS,
@@ -67,7 +74,7 @@ impl TestZone {
 
     /// Returns DS rdata for this zone's key that claims `algorithm`, which lets a
     /// test build a DS RRset whose algorithm the validator does not implement.
-    pub(super) fn ds_rdata(&self, algorithm: u8) -> Vec<u8> {
+    pub fn ds_rdata(&self, algorithm: u8) -> Vec<u8> {
         let owner = self.name.to_canonical_wire();
         let mut digest_input = owner;
         digest_input.extend_from_slice(&self.dnskey_rdata);
@@ -80,7 +87,7 @@ impl TestZone {
         rdata
     }
 
-    pub(super) fn trust_anchor(&self) -> TrustAnchor {
+    pub fn trust_anchor(&self) -> TrustAnchor {
         TrustAnchor {
             zone: ".",
             key_tag: self.key_tag(),
@@ -92,7 +99,7 @@ impl TestZone {
     /// Returns `rrset` followed by this zone's RRSIG over it.
     ///
     /// All records must share one owner, type and TTL.
-    pub(super) fn signed(&self, rrset: Vec<DnsResourceRecord>) -> Vec<DnsResourceRecord> {
+    pub fn signed(&self, rrset: Vec<DnsResourceRecord>) -> Vec<DnsResourceRecord> {
         let rrsig = self.sign(&rrset);
         rrset.into_iter().chain([rrsig]).collect()
     }
@@ -100,11 +107,7 @@ impl TestZone {
     /// Returns `rrset`, owned by a wildcard, signed and then expanded into an
     /// answer for `name`: every record, the RRSIG included, renamed to `name`
     /// while the signature still covers the wildcard (RFC 4035 §5.3.4).
-    pub(super) fn expanded(
-        &self,
-        rrset: Vec<DnsResourceRecord>,
-        name: &str,
-    ) -> Vec<DnsResourceRecord> {
+    pub fn expanded(&self, rrset: Vec<DnsResourceRecord>, name: &str) -> Vec<DnsResourceRecord> {
         self.signed(rrset)
             .into_iter()
             .map(|rr| DnsResourceRecord {
@@ -116,12 +119,7 @@ impl TestZone {
 
     /// Builds this zone's NSEC record at `owner`, signed, proving that `owner`
     /// holds exactly `types` and that no name sorts between it and `next`.
-    pub(super) fn nsec(
-        &self,
-        owner: &str,
-        next: &str,
-        types: &[RecordType],
-    ) -> Vec<DnsResourceRecord> {
+    pub fn nsec(&self, owner: &str, next: &str, types: &[RecordType]) -> Vec<DnsResourceRecord> {
         let mut rdata = Domain::new(next).to_canonical_wire();
         rdata.extend_from_slice(&type_bitmap(types));
         self.signed(vec![self.record(
@@ -133,7 +131,7 @@ impl TestZone {
 
     /// Builds this zone's NSEC3 record (SHA-1, no salt, `iterations` extra
     /// hash rounds), signed, for the hash range from `owner_hash` to `next_hash`.
-    pub(super) fn nsec3(
+    pub fn nsec3(
         &self,
         owner_hash: &[u8],
         next_hash: &[u8],
@@ -193,12 +191,12 @@ impl TestZone {
 }
 
 /// Builds an unsigned record, for data a test expects the validator to reject.
-pub(super) fn unsigned(owner: &str, rtype: RecordType, rdata: Vec<u8>) -> DnsResourceRecord {
+pub fn unsigned(owner: &str, rtype: RecordType, rdata: Vec<u8>) -> DnsResourceRecord {
     DnsResourceRecord::new(Domain::new(owner), rtype, RecordClass::IN, TTL, rdata)
 }
 
 /// Encodes a response with the given rcode and sections.
-pub(super) fn response(
+pub fn response(
     rcode: ResponseCode,
     answers: Vec<DnsResourceRecord>,
     authority: Vec<DnsResourceRecord>,
@@ -218,8 +216,8 @@ pub(super) fn response(
     .to_bytes()
 }
 
-/// NSEC3 hash of `name` with the parameters [`TestZone::nsec3`] uses.
-pub(super) fn hashed(name: &str, iterations: u16) -> Vec<u8> {
+/// NSEC3 hash of `name` with the parameters [`SignedZone::nsec3`] uses.
+pub fn hashed(name: &str, iterations: u16) -> Vec<u8> {
     nsec3_hash(1, iterations, &[], &Domain::new(name).to_canonical_wire())
         .expect("SHA-1 is supported")
 }
