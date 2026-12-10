@@ -10,6 +10,8 @@ use std::sync::Arc;
 use ixtr::dns::dns_message::{DnsMessage, RecordType, ResponseCode};
 use ixtr::dns::resolver::IterativeResolver;
 use ixtr::server::store::{DnsStore, DnsStoreMemory, LookupResult};
+use ixtr::server::zone_registry::ZoneRegistry;
+use ixtr::utils::logger::NoopLogger;
 
 use super::super::helpers;
 use ixtr::dns::dnssec::ValidationState;
@@ -57,7 +59,11 @@ async fn nodata_cached() {
         ValidationState::Indeterminate,
     );
 
-    let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
+    // The zone gives the authoritative NODATA answer a SOA, without which
+    // the resolver would not cache it (RFC 2308 §5).
+    let zone_registry = Arc::new(ZoneRegistry::new(Arc::new(NoopLogger)));
+    zone_registry.ensure_zone(&*auth_store, "nodata.test");
+    let auth = helpers::spawn_with_zone_registry(Arc::clone(&auth_store), zone_registry).await;
     let resolver_store = Arc::new(DnsStoreMemory::new());
     let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::clone(&resolver_store), resolver).await;

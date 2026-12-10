@@ -140,11 +140,11 @@ async fn rfc2308_negative_cache_ttl_from_soa_minimum() {
         30,
     )));
     // Derive TTL from the wire the same way the upstream cache writer does.
-    let neg_ttl = nxdomain_wire.extract_negative_ttl(60);
+    let neg_ttl = nxdomain_wire.negative_ttl();
     store.update(CacheUpdate::Nxdomain {
         qname: "neg-ttl.zone.test".to_string(),
         wire: Some(nxdomain_wire),
-        ttl_secs: Some(neg_ttl),
+        ttl_secs: neg_ttl,
         state: ValidationState::Indeterminate,
     });
 

@@ -10,15 +10,8 @@
 //! - A client that sends an EDNS version > 0 is requesting a higher EDNS version
 //!   than the server supports.
 //! - A server that only supports EDNS version 0 must respond with RCODE=BADVERS
-//!   (extended RCODE 16) when it receives a query with EDNS version > 0.
-//!
-//! ## Known gap
-//!
-//! This server does not currently inspect the OPT version field before
-//! resolving a query, so it never produces a BADVERS response. See
-//! `rfc6891_edns_version_nonzero_is_not_yet_rejected_with_badvers` below, which
-//! documents this as a known limitation rather than asserting compliant
-//! rejection.
+//!   (extended RCODE 16) when it receives a query with EDNS version > 0, and
+//!   advertise its own highest version (0) in the response OPT record.
 //!
 //! ## Separation note
 //!
@@ -105,26 +98,58 @@ async fn rfc6891_edns_version_zero_accepted() {
     );
 }
 
-/// Spec: RFC 6891 §6.1.3 -- EDNS version > 0 should be rejected with BADVERS.
+/// Spec: RFC 6891 §6.1.3: EDNS version > 0 is rejected with BADVERS.
 /// Verifies:
-/// - A version=1 EDNS query does not return RCODE=Unknown(16) (BADVERS).
-///
-/// Known Limitation:
-/// - The server does not inspect the OPT version field before resolving a
-///   query, so it never produces BADVERS. This test documents the gap
-///   rather than asserting RFC-compliant rejection.
+/// - The header RCODE carries the low 4 bits of BADVERS (0).
+/// - The response OPT carries the high 8 bits of BADVERS (1) and version 0.
+/// - The query is not answered: the answer section is empty even though a
+///   record exists for the name.
 #[tokio::test]
-async fn rfc6891_edns_version_nonzero_is_not_yet_rejected_with_badvers() {
+async fn rfc6891_edns_version_nonzero_rejected_with_badvers() {
     let srv = helpers::spawn_non_recursive().await;
-
-    let query = build_edns_version_query(2, "edns-v1.test", 1);
-    let raw = helpers::udp_query(srv.udp_addr, &query).await;
-    let msg = DnsMessage::from_bytes(&raw).unwrap();
-
-    assert_ne!(
-        msg.header.response_code,
-        ResponseCode::Unknown(16), // BADVERS
-        "the server does not implement EDNS version negotiation yet, so it never \
-         produces BADVERS; this asserts the known-gap behaviour rather than RFC compliance"
+    srv.store.insert_record(
+        "edns-v1.test",
+        RecordType::A,
+        vec![1, 2, 3, 4],
+        300,
+        ValidationState::Indeterminate,
     );
+
+    for transport_is_udp in [true, false] {
+        let query = build_edns_version_query(2, "edns-v1.test", 1);
+        let raw = if transport_is_udp {
+            helpers::udp_query(srv.udp_addr, &query).await
+        } else {
+            helpers::tcp_query(srv.tcp_addr, &query).await
+        };
+        let msg = DnsMessage::from_bytes(&raw).unwrap();
+
+        assert_eq!(msg.header.id, 2);
+        assert_eq!(
+            msg.header.response_code,
+            ResponseCode::NoError,
+            "BADVERS (16) leaves 0 in the 4-bit header RCODE"
+        );
+        assert!(
+            msg.answers.is_empty(),
+            "a BADVERS response must not answer the query"
+        );
+        let opts: Vec<_> = msg
+            .additional
+            .iter()
+            .filter(|rr| rr.record_type == RecordType::OPT)
+            .collect();
+        assert_eq!(
+            opts.len(),
+            1,
+            "a BADVERS response must carry exactly one OPT record"
+        );
+        let ttl = opts[0].ttl;
+        assert_eq!(
+            ttl >> 24,
+            1,
+            "OPT extended RCODE must hold the high bits of BADVERS"
+        );
+        assert_eq!((ttl >> 16) & 0xFF, 0, "OPT must advertise version 0");
+    }
 }

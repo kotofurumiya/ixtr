@@ -165,6 +165,34 @@ impl DnsMessage {
             .is_some_and(|opt| opt.ttl & EDNS_FLAG_DO != 0)
     }
 
+    /// Reports whether the Answer section holds data relevant to `question`: an
+    /// RRset of the queried type at the queried name, or a CNAME there that
+    /// redirects the query. Any record at the name counts for a query of type
+    /// ANY.
+    ///
+    /// A NOERROR response for which this is false is a NODATA answer (RFC 2308
+    /// §2.2), even when its Answer section carries other records such as an
+    /// RRSIG or NSEC with no covered RRset.
+    pub fn answers_question(&self, question: &DnsQuestion) -> bool {
+        let qname = question.name.to_string();
+        self.answers.iter().any(|rr| {
+            rr.name.to_string().eq_ignore_ascii_case(&qname)
+                && (question.record_type == RecordType::ANY
+                    || rr.record_type == question.record_type
+                    || rr.record_type == RecordType::CNAME)
+        })
+    }
+
+    /// Returns the EDNS version the requester speaks, read from its OPT record
+    /// (RFC 6891 §6.1.3), or `None` when the message carries no OPT record.
+    pub fn edns_version(&self) -> Option<u8> {
+        self.additional
+            .iter()
+            .find(|rr| rr.record_type == RecordType::OPT)
+            // The OPT TTL packs extended RCODE, VERSION, then flags, high byte first.
+            .map(|opt| (opt.ttl >> 16) as u8)
+    }
+
     /// Replaces any EDNS OPT record with one that advertises `udp_payload_size` and
     /// sets the DO bit, so that the answering server includes DNSSEC records
     /// (RFC 3225 §3, RFC 6891 §6.1.3).
@@ -379,24 +407,37 @@ impl DnsMessage {
     }
 
     /// Builds a wire-format NXDOMAIN response for use as a resolver reply.
+    ///
+    /// The Authority section carries a SOA for the parent of `domain` with a
+    /// negative TTL of 60 seconds, as an authoritative server would send
+    /// (RFC 2308 §3).
     pub fn nxdomain_response(id: u16, domain: &str) -> Self {
         let name = Domain::new(domain);
+        let zone = Domain::new(name.parent_zone().unwrap_or_default());
         let question = DnsQuestion {
             size: name.wire_len() + 4,
             name,
             record_type: RecordType::A,
             record_class: RecordClass::IN,
         };
+        // SOA RDATA: root MNAME and RNAME, then SERIAL, REFRESH, RETRY,
+        // EXPIRE, and MINIMUM.
+        let mut soa_rdata = vec![0x00, 0x00];
+        for field in [1u32, 3_600, 600, 86_400, 60] {
+            soa_rdata.extend_from_slice(&field.to_be_bytes());
+        }
+        let soa = DnsResourceRecord::new(zone, RecordType::SOA, RecordClass::IN, 60, soa_rdata);
         let mut header = DnsHeader::new();
         header.id = id;
         header.query_response = true;
         header.response_code = ResponseCode::NameError;
         header.question_count = 1;
+        header.authority_count = 1;
         DnsMessage {
             header,
             questions: vec![question],
             answers: vec![],
-            authority: vec![],
+            authority: vec![soa],
             additional: vec![],
         }
     }

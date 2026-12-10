@@ -243,11 +243,22 @@ impl RawDnsWire {
     /// When `tcp_keepalive_100ms` is `Some(t)`, the TCP Keepalive EDNS option
     /// (RFC 7828, option code 11) is appended with `t` in 100 ms units.
     pub fn append_edns_opt(&mut self, server_payload: u16, tcp_keepalive_100ms: Option<u16>) {
+        self.append_opt_record(server_payload, 0, tcp_keepalive_100ms);
+    }
+
+    /// Appends an OPT record whose TTL field is `ttl`, which carries the extended
+    /// RCODE, the EDNS version and the flags (RFC 6891 §6.1.3).
+    fn append_opt_record(
+        &mut self,
+        server_payload: u16,
+        ttl: u32,
+        tcp_keepalive_100ms: Option<u16>,
+    ) {
         let mut buf = self.buffer.to_vec();
         buf.push(0x00); // root name
         buf.extend_from_slice(&41u16.to_be_bytes()); // TYPE OPT = 41
         buf.extend_from_slice(&server_payload.to_be_bytes()); // CLASS = UDP payload size
-        buf.extend_from_slice(&0u32.to_be_bytes()); // TTL = 0
+        buf.extend_from_slice(&ttl.to_be_bytes());
         match tcp_keepalive_100ms {
             Some(t) => {
                 // RDLENGTH(2) + option-code 11(2) + option-length 2(2) + value(2)
@@ -307,6 +318,22 @@ impl RawDnsWire {
         RawDnsWire {
             buffer: buf.into_boxed_slice(),
         }
+    }
+
+    /// Builds the BADVERS response to a request whose EDNS version this server
+    /// does not implement (RFC 6891 §6.1.3).
+    ///
+    /// BADVERS is extended RCODE 16, which does not fit the 4-bit header field:
+    /// the header carries its low 4 bits (0) and the OPT record carries the high
+    /// 8 bits (1). The OPT record also advertises version 0, the highest version
+    /// this server implements, and `server_payload` as its UDP payload size.
+    pub fn build_badvers_response(request: &DnsMessage, server_payload: u16) -> Self {
+        const BADVERS: u16 = 16;
+        let mut wire =
+            Self::build_error_response(request, ResponseCode::from((BADVERS & 0x0F) as u8));
+        let extended_rcode = u32::from(BADVERS >> 4);
+        wire.append_opt_record(server_payload, extended_rcode << 24, None);
+        wire
     }
 
     /// Extracts the first question name (QNAME) in wire format without allocation.
@@ -587,19 +614,13 @@ impl RawDnsWire {
         self.buffer = msg.to_bytes().into_boxed_slice();
     }
 
-    /// Extracts the negative TTL from the SOA record in the Authority section.
+    /// Returns how long a negative answer may be cached, taken from the SOA
+    /// record in the Authority section as the smaller of its TTL and MINIMUM
+    /// field (RFC 2308 §5).
     ///
-    /// Returns `fallback_ttl` when the Authority section contains no SOA record
-    /// or the message is malformed.
-    pub fn extract_negative_ttl(&self, fallback_ttl: u32) -> u32 {
-        self.find_soa_negative_ttl().unwrap_or(fallback_ttl)
-    }
-
-    /// Scans the Authority section for a SOA record and extracts the negative TTL.
-    ///
-    /// Returns `None` when the message is malformed or no SOA record is present.
-    /// All parsing is zero-allocation: names are skipped without decoding into strings.
-    fn find_soa_negative_ttl(&self) -> Option<u32> {
+    /// Returns `None` when the message is malformed or carries no SOA record;
+    /// such a negative answer should not be cached at all.
+    pub fn negative_ttl(&self) -> Option<u32> {
         let msg = &self.buffer;
         if msg.len() < 12 {
             return None;
@@ -1061,26 +1082,26 @@ mod tests {
     fn negative_ttl_uses_soa_ttl_when_lower() {
         // SOA TTL(60) < MINIMUM(300) → negative TTL must be 60.
         let wire = RawDnsWire::from(make_nxdomain_with_soa(60, 300));
-        assert_eq!(wire.extract_negative_ttl(999), 60);
+        assert_eq!(wire.negative_ttl(), Some(60));
     }
 
     #[test]
     fn negative_ttl_uses_minimum_when_lower() {
         // MINIMUM(60) < SOA TTL(300) → negative TTL must be 60.
         let wire = RawDnsWire::from(make_nxdomain_with_soa(300, 60));
-        assert_eq!(wire.extract_negative_ttl(999), 60);
+        assert_eq!(wire.negative_ttl(), Some(60));
     }
 
     #[test]
-    fn negative_ttl_returns_fallback_when_no_soa() {
+    fn negative_ttl_is_none_without_soa() {
         let wire = RawDnsWire::from(make_nxdomain_no_soa());
-        assert_eq!(wire.extract_negative_ttl(42), 42);
+        assert_eq!(wire.negative_ttl(), None);
     }
 
     #[test]
-    fn negative_ttl_returns_fallback_for_truncated_header() {
+    fn negative_ttl_is_none_for_truncated_header() {
         let wire = RawDnsWire::from(vec![0u8; 6]); // shorter than 12-byte header
-        assert_eq!(wire.extract_negative_ttl(30), 30);
+        assert_eq!(wire.negative_ttl(), None);
     }
 
     #[test]
