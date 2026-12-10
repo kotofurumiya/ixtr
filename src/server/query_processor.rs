@@ -374,6 +374,11 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
             return None;
         }
 
+        // The store holds only class IN data; other classes take the full path.
+        if !asks_class_in(raw) {
+            return None;
+        }
+
         // Direct wire-format lookup: decodes qname into a stack buffer without
         // allocating a String. Only serves positive hits; others fall through to full path.
         let LookupResult::RawWire {
@@ -442,6 +447,12 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
 /// `None` when it carries no response at all (`QueryResult::Drop`, which
 /// never reaches the client and so has nothing to attribute
 /// `dns.response.count`/`dns.response.size` to).
+/// Returns whether the first question of the wire query `raw` is in class IN,
+/// the only class this server stores data for.
+fn asks_class_in(raw: &[u8]) -> bool {
+    RawDnsWire::qclass(raw).map(RecordClass::from_u16) == Some(RecordClass::IN)
+}
+
 fn response_rcode_and_size(result: &QueryResult) -> Option<(ResponseCode, usize)> {
     match result {
         QueryResult::Response(bytes) | QueryResult::FormerrResponse(bytes) => {
@@ -505,6 +516,13 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
     }
 
     fn resolve_from_store_uncounted(&self, raw: &[u8]) -> LookupResult {
+        // The store is keyed by name and type alone and holds only class IN
+        // data, both this server's zones and cached upstream answers. A query
+        // in any other class must not be answered from it.
+        if !asks_class_in(raw) {
+            return LookupResult::Miss;
+        }
+
         // Wire-format path avoids allocating a String for qname on a definitive hit.
         let result = self.store.lookup_wire(raw);
         if result != LookupResult::Miss {
@@ -919,6 +937,18 @@ mod tests {
             ttl_secs: Some(300),
             state: ValidationState::Indeterminate,
         });
+    }
+
+    #[test]
+    fn fastpath_does_not_serve_in_data_to_another_class() {
+        let p = make_processor();
+        let domain = "fastpath-ch.example.com";
+        seed_a_record(&p, domain);
+
+        let mut query = build_query(0xABCD, domain);
+        let qclass_low = query.len() - 1;
+        query[qclass_low] = 3; // CH
+        assert!(p.wire_fastpath(&query).is_none());
     }
 
     #[test]
