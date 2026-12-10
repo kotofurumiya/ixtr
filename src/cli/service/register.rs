@@ -6,12 +6,15 @@ use serde::Serialize;
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::config::service_config::IxtrServiceConfig;
+use crate::utils::backoff::ExponentialBackoff;
 use crate::utils::instance_id::generate_instance_id;
 use crate::utils::logger::{JsonLogger, LogLevel, LogRecord, Logger};
 use crate::utils::time::RealClock;
 
-const BACKOFF_BASE_MS: u64 = 1_000;
-const BACKOFF_MAX_MS: u64 = 300_000; // 5 minutes
+/// Wait before retrying after transient failures: 1 s, doubling per
+/// consecutive failure, up to 5 minutes.
+const RETRY_BACKOFF: ExponentialBackoff =
+    ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(300));
 
 #[derive(Serialize)]
 struct RegisterBody {
@@ -79,7 +82,8 @@ async fn event_loop(
     let client = Client::new();
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sigterm = signal(SignalKind::terminate())?;
-    let mut backoff_ms = BACKOFF_BASE_MS;
+    // Transient failures since the last success; selects the backoff delay.
+    let mut consecutive_failures: u32 = 0;
 
     // Resolved once and reused for every renewal in this process run: renewals
     // must reuse the same instance_id so they update the same registry entry
@@ -97,14 +101,14 @@ async fn event_loop(
         };
 
         // Each arm either returns early or produces the duration to sleep before the next attempt.
-        let sleep_ms: u64 = match outcome {
+        let sleep = match outcome {
             AttemptResult::Success => {
                 // Reset backoff on success so the next transient failure starts fresh.
-                backoff_ms = BACKOFF_BASE_MS;
+                consecutive_failures = 0;
                 if once {
                     return Ok(());
                 }
-                config.register_interval_ms
+                Duration::from_millis(config.register_interval_ms)
             }
             AttemptResult::ClientError(msg) => return Err(msg.into()),
             AttemptResult::RetryAfter(wait_ms) => {
@@ -121,38 +125,37 @@ async fn event_loop(
                     )
                     .field("wait_ms", wait_ms as i64),
                 );
-                wait_ms
+                Duration::from_millis(wait_ms)
             }
             AttemptResult::NetworkError(msg) => {
                 if once {
                     return Err(format!("network error: {msg}").into());
                 }
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                let wait = RETRY_BACKOFF.delay(consecutive_failures);
                 logger.log(
                     LogRecord::new(LogLevel::Warn, "network error, retrying (backoff)")
                         .field("error", msg)
-                        .field("wait_ms", backoff_ms as i64),
+                        .field("wait_ms", wait.as_millis() as i64),
                 );
-                // Capture current backoff before advancing so this iteration sleeps the right amount.
-                let wait = backoff_ms;
-                backoff_ms = (backoff_ms * 2).min(BACKOFF_MAX_MS);
                 wait
             }
             AttemptResult::Backoff => {
                 if once {
                     return Err("registration failed".into());
                 }
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                let wait = RETRY_BACKOFF.delay(consecutive_failures);
                 logger.log(
                     LogRecord::new(LogLevel::Warn, "registration failed, retrying (backoff)")
-                        .field("wait_ms", backoff_ms as i64),
+                        .field("wait_ms", wait.as_millis() as i64),
                 );
-                let wait = backoff_ms;
-                backoff_ms = (backoff_ms * 2).min(BACKOFF_MAX_MS);
                 wait
             }
         };
 
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+            _ = tokio::time::sleep(sleep) => {}
             _ = sigint.recv() => return Ok(()),
             _ = sigterm.recv() => return Ok(()),
         }
