@@ -98,7 +98,8 @@ pub struct UdpConfig {
     pub bind_port: u16,
     /// Total worker threads for DNS listeners.
     pub worker_threads: usize,
-    /// Maximum simultaneous in-flight UDP query tasks.
+    /// Maximum UDP queries processed at once outside the receive loop,
+    /// across all UDP workers. Fastpath cache hits are not counted.
     pub concurrent_max: usize,
     /// Milliseconds to wait for a UDP datagram read before discarding it.
     pub read_timeout_ms: u64,

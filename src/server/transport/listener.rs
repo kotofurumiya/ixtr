@@ -123,12 +123,20 @@ pub trait DnsListener {
 /// Receives datagrams, applies rate limiting, and delegates query processing
 /// to the embedded processor. Responses are forwarded to a shared send worker
 /// via `send_txs` to avoid blocking the receive loop.
+///
+/// Fastpath hits are answered inline: they never wait, and spawning a task
+/// for each costs more than it saves. Every other query may wait on an
+/// upstream, so it runs in its own task; otherwise one slow or unresponsive
+/// upstream would hold up every query behind it on this socket, cache hits
+/// included. `in_flight` bounds those tasks, and a query that finds no
+/// permit is dropped.
 pub struct UdpServer<C: Clock = crate::utils::time::RealClock> {
     pub(crate) processor: Arc<dyn AnyQueryProcessor>,
     pub(crate) transport: UdpTransport,
     pub(crate) rate_limiter: Arc<RateLimiter<C>>,
     pub(crate) read_timeout: Duration,
     pub(crate) send_txs: Arc<Vec<mpsc::UnboundedSender<UdpSendItem>>>,
+    pub(crate) in_flight: Arc<Semaphore>,
     pub(crate) ctx: Arc<AppContext>,
 }
 
@@ -140,6 +148,7 @@ impl<C: Clock> DnsListener for UdpServer<C> {
             rate_limiter,
             read_timeout,
             send_txs,
+            in_flight,
             ctx,
         } = self;
         let n_senders = send_txs.len();
@@ -203,17 +212,31 @@ impl<C: Clock> DnsListener for UdpServer<C> {
                         continue;
                     }
 
-                    let req_ctx = RequestContext::from_peer(peer.to_string());
-                    let response = match processor
-                        .process_query_dyn(&datagram.data, Transport::Udp, &req_ctx)
-                        .await
-                    {
-                        QueryResult::Response(r) | QueryResult::FormerrResponse(r) => r,
-                        QueryResult::Drop => continue,
+                    let Ok(permit) = Arc::clone(&in_flight).try_acquire_owned() else {
+                        if let Some(metrics) = &ctx.metrics {
+                            metrics.increment_counter(
+                                &DNS_QUERY_DROPPED,
+                                dns_query_dropped_attrs(DroppedReason::Overloaded),
+                                1,
+                            );
+                        }
+                        continue;
                     };
-                    let idx = send_idx % n_senders;
+                    let processor = Arc::clone(&processor);
+                    let tx = send_txs[send_idx % n_senders].clone();
                     send_idx = send_idx.wrapping_add(1);
-                    let _ = send_txs[idx].send((response, peer));
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let req_ctx = RequestContext::from_peer(peer.to_string());
+                        let response = match processor
+                            .process_query_dyn(&datagram.data, Transport::Udp, &req_ctx)
+                            .await
+                        {
+                            QueryResult::Response(r) | QueryResult::FormerrResponse(r) => r,
+                            QueryResult::Drop => return,
+                        };
+                        let _ = tx.send((response, peer));
+                    });
                 }
             }
         }
@@ -408,5 +431,127 @@ impl<C: Clock> DnsListener for TcpServer<C> {
         // listener exits. Each connection ends on its own read timeout or when
         // the client closes; the accept loop above stops new arrivals.
         while conns.join_next().await.is_some() {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::net::UdpSocket;
+
+    use super::*;
+    use crate::dns::dns_message::{DnsMessage, RecordType};
+    use crate::server::transport::bind_udp;
+    use crate::utils::logger::NoopLogger;
+
+    /// Answers names starting with `hit` from the fastpath, never answers
+    /// names starting with `stall` (an upstream that does not reply), and
+    /// echoes everything else back as a response.
+    #[derive(Default)]
+    struct StubProcessor {
+        processed: AtomicUsize,
+    }
+
+    fn first_label(raw: &[u8]) -> &[u8] {
+        &raw[13..13 + raw[12] as usize]
+    }
+
+    fn as_response(raw: &[u8]) -> Vec<u8> {
+        let mut reply = raw.to_vec();
+        reply[2] |= 0x80;
+        reply
+    }
+
+    impl AnyQueryProcessor for StubProcessor {
+        fn process_query_dyn<'a>(
+            &'a self,
+            raw: &'a [u8],
+            _transport: Transport,
+            _req_ctx: &'a RequestContext,
+        ) -> Pin<Box<dyn Future<Output = QueryResult> + Send + 'a>> {
+            self.processed.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if first_label(raw).starts_with(b"stall") {
+                    std::future::pending::<()>().await;
+                }
+                QueryResult::Response(as_response(raw))
+            })
+        }
+
+        fn try_wire_fastpath(&self, raw: &[u8]) -> Option<Vec<u8>> {
+            first_label(raw)
+                .starts_with(b"hit")
+                .then(|| as_response(raw))
+        }
+    }
+
+    /// Starts one UDP listener on a single socket and returns its address.
+    async fn spawn_listener(processor: Arc<StubProcessor>, in_flight: usize) -> SocketAddr {
+        let (mut transports, addr) = bind_udp("127.0.0.1:0", 1).await.unwrap();
+        let transport = transports.remove(0);
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(udp_send_worker(rx, transport.sender()));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        // Keep the listener running until the test's runtime ends.
+        std::mem::forget(shutdown_tx);
+        let server: UdpServer = UdpServer {
+            processor,
+            transport,
+            rate_limiter: Arc::new(RateLimiter::new(0)),
+            read_timeout: Duration::from_millis(500),
+            send_txs: Arc::new(vec![tx]),
+            in_flight: Arc::new(Semaphore::new(in_flight)),
+            ctx: Arc::new(AppContext::new(Arc::new(NoopLogger))),
+        };
+        tokio::spawn(server.serve(shutdown_rx));
+        addr
+    }
+
+    async fn send(client: &UdpSocket, server: SocketAddr, id: u16, name: &str) {
+        let query = DnsMessage::query(id, name, RecordType::A).to_bytes();
+        client.send_to(&query, server).await.unwrap();
+    }
+
+    /// Receives one reply and returns its transaction ID. The timeout only
+    /// stops a broken listener from hanging the test.
+    async fn recv_id(client: &UdpSocket) -> u16 {
+        let mut buf = [0u8; 512];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buf))
+            .await
+            .expect("no reply")
+            .unwrap();
+        assert!(len >= 2);
+        u16::from_be_bytes([buf[0], buf[1]])
+    }
+
+    #[tokio::test]
+    async fn queries_are_answered_while_another_waits_on_upstream() {
+        let processor = Arc::new(StubProcessor::default());
+        let server = spawn_listener(Arc::clone(&processor), 16).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        send(&client, server, 1, "stall.test").await;
+        send(&client, server, 2, "hit.test").await;
+        assert_eq!(recv_id(&client).await, 2);
+        send(&client, server, 3, "miss.test").await;
+        assert_eq!(recv_id(&client).await, 3);
+    }
+
+    #[tokio::test]
+    async fn query_beyond_in_flight_limit_is_dropped_but_fastpath_still_answers() {
+        let processor = Arc::new(StubProcessor::default());
+        let server = spawn_listener(Arc::clone(&processor), 1).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        send(&client, server, 1, "stall.test").await;
+        send(&client, server, 2, "miss.test").await;
+        send(&client, server, 3, "hit.test").await;
+        // The socket is read in order, so the fastpath reply proves the
+        // listener has already seen the second query.
+        assert_eq!(recv_id(&client).await, 3);
+        assert_eq!(processor.processed.load(Ordering::SeqCst), 1);
     }
 }

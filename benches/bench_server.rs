@@ -59,12 +59,7 @@ fn bench_udp_no_resolver(c: &mut Criterion, workers: usize) {
         } else {
             Arc::new(seed_store(100))
         };
-        let addr = start_udp_server_reuseport(
-            &rt,
-            make_server(&config, store),
-            workers,
-            config.udp.read_timeout_ms,
-        );
+        let addr = start_udp_server_reuseport(&rt, make_server(&config, store));
         let client = Arc::new(
             rt.block_on(UdpSocket::bind("127.0.0.1:0"))
                 .expect("client bind failed"),
@@ -117,8 +112,6 @@ fn bench_udp_with_resolver(c: &mut Criterion) {
         let addr = start_udp_server_reuseport(
             &rt,
             make_server_with_resolver(&config, Arc::new(seed_store(100)), resolver),
-            workers,
-            config.udp.read_timeout_ms,
         );
         let client = Arc::new(
             rt.block_on(UdpSocket::bind("127.0.0.1:0"))
@@ -151,8 +144,6 @@ fn bench_udp_with_resolver(c: &mut Criterion) {
         let addr = start_udp_server_reuseport(
             &rt,
             make_server_with_resolver(&config, Arc::new(seed_store(100)), resolver),
-            workers,
-            config.udp.read_timeout_ms,
         );
         let client = Arc::new(
             rt.block_on(UdpSocket::bind("127.0.0.1:0"))
@@ -188,8 +179,6 @@ fn bench_udp_with_resolver(c: &mut Criterion) {
         let addr = start_udp_server_reuseport(
             &rt,
             make_server_with_resolver(&config, Arc::new(DnsStoreMemory::new()), resolver),
-            workers,
-            config.udp.read_timeout_ms,
         );
         let client = Arc::new(
             rt.block_on(UdpSocket::bind("127.0.0.1:0"))
@@ -281,7 +270,7 @@ fn bench_dns_api_coexistence(c: &mut Criterion) {
     let store = Arc::new(seed_store(100));
 
     let server = make_server(&config, Arc::clone(&store));
-    let addr = start_udp_server_reuseport(&rt, server, workers, config.udp.read_timeout_ms);
+    let addr = start_udp_server_reuseport(&rt, server);
     let client = Arc::new(
         rt.block_on(UdpSocket::bind("127.0.0.1:0"))
             .expect("client bind failed"),

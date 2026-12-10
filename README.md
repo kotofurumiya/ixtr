@@ -191,7 +191,7 @@ Compose.
 | `IXTR_RESOLVER_SOCKET_POOL_PER_THREAD` | `8` | Upstream UDP sockets per thread (forwarding mode only) |
 | `IXTR_RESOLVER_SOCKET_POOL_MAX` | *(unlimited)* | Hard cap on total upstream sockets (forwarding mode only) |
 | `IXTR_RESOLVER_ROOT_HINTS_PATH` | *(none)* | File path or HTTP(S) URL to an RFC 1035 zone file listing root hints; required when `IXTR_RESOLVER_MODE=iterative`, ignored otherwise |
-| `IXTR_UDP_CONCURRENT_MAX` | `4096` | Max simultaneous in-flight UDP tasks |
+| `IXTR_UDP_CONCURRENT_MAX` | `4096` | Max UDP queries processed at once outside the receive loop (cache hits on the fast path are not counted); queries beyond it are dropped |
 | `IXTR_UDP_READ_TIMEOUT_MS` | `500` | UDP read timeout in milliseconds |
 | `IXTR_UDP_SEND_WORKERS` | *(auto)* | Dedicated UDP send-to workers; defaults to `(dns_max_threads / 2).max(1)` |
 | `IXTR_TCP_CONNECTIONS_MAX` | `1000` | Max simultaneous TCP connections |
