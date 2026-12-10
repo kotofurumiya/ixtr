@@ -12,7 +12,7 @@ use crate::dns::dnssec::nsec3::nsec3_hash;
 use crate::dns::dnssec::trust_anchor::TrustAnchor;
 use crate::dns::dnssec::{Algorithm, DnskeyRdata, RrsigData};
 
-use super::zone_keys::encode_rr_canonical;
+use super::zone_keys::{encode_rr_canonical, rrsig_labels};
 
 /// Signature inception used for every RRSIG a [`TestZone`] makes.
 pub(super) const INCEPTION: u32 = 1_000_000;
@@ -97,6 +97,23 @@ impl TestZone {
         rrset.into_iter().chain([rrsig]).collect()
     }
 
+    /// Returns `rrset`, owned by a wildcard, signed and then expanded into an
+    /// answer for `name`: every record, the RRSIG included, renamed to `name`
+    /// while the signature still covers the wildcard (RFC 4035 §5.3.4).
+    pub(super) fn expanded(
+        &self,
+        rrset: Vec<DnsResourceRecord>,
+        name: &str,
+    ) -> Vec<DnsResourceRecord> {
+        self.signed(rrset)
+            .into_iter()
+            .map(|rr| DnsResourceRecord {
+                name: Domain::new(name),
+                ..rr
+            })
+            .collect()
+    }
+
     /// Builds this zone's NSEC record at `owner`, signed, proving that `owner`
     /// holds exactly `types` and that no name sorts between it and `next`.
     pub(super) fn nsec(
@@ -136,7 +153,7 @@ impl TestZone {
 
         let mut rdata = first.record_type.to_u16().to_be_bytes().to_vec();
         rdata.push(Algorithm::EcdsaP256Sha256 as u8);
-        rdata.push(label_count(&owner));
+        rdata.push(rrsig_labels(&owner));
         rdata.extend_from_slice(&first.ttl.to_be_bytes());
         rdata.extend_from_slice(&EXPIRATION.to_be_bytes());
         rdata.extend_from_slice(&INCEPTION.to_be_bytes());
@@ -147,7 +164,7 @@ impl TestZone {
         sorted.sort_by(|a, b| a.rdata.cmp(&b.rdata));
         let canonical: Vec<Vec<u8>> = sorted
             .iter()
-            .map(|rr| encode_rr_canonical(rr, first.ttl))
+            .map(|rr| encode_rr_canonical(&owner, rr, first.ttl))
             .collect();
         let base = RrsigData::from_bytes(&rdata)
             .expect("RRSIG header must parse")
@@ -216,18 +233,6 @@ fn type_bitmap(types: &[RecordType]) -> Vec<u8> {
     let mut bitmap = vec![0, bits.len() as u8];
     bitmap.extend_from_slice(&bits);
     bitmap
-}
-
-fn label_count(name_wire: &[u8]) -> u8 {
-    let mut count = 0;
-    let mut pos = 0;
-    while let Some(&len) = name_wire.get(pos)
-        && len != 0
-    {
-        count += 1;
-        pos += usize::from(len) + 1;
-    }
-    count
 }
 
 /// RFC 4648 §7 base32hex without padding, as NSEC3 owner labels use it.

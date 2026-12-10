@@ -1,44 +1,3 @@
-/// Checks whether a sorted NSEC chain proves that `qname` does not exist (NXDOMAIN).
-///
-/// Returns `true` when at least one NSEC record covers the canonical interval
-/// `(owner, next_name)` that encloses `qname` (RFC 4035 §5.4).
-///
-/// `nsec_owners` and `nsec_next_names` are parallel slices of lowercase wire-format
-/// domain names extracted from the Authority section of the response.
-pub fn prove_nxdomain_nsec(
-    qname_wire: &[u8],
-    nsec_owners: &[&[u8]],
-    nsec_next_names: &[&[u8]],
-) -> bool {
-    if nsec_owners.len() != nsec_next_names.len() {
-        return false;
-    }
-    nsec_owners
-        .iter()
-        .zip(nsec_next_names.iter())
-        .any(|(owner, next)| covers_name(owner, next, qname_wire))
-}
-
-/// Checks whether a sorted NSEC chain proves that `qname` has no records of `qtype` (NODATA).
-///
-/// Returns `true` when an NSEC record matches `qname` exactly and the type bitmap does not
-/// include `qtype` (RFC 4035 §5.4).
-///
-/// `nsec_owner` is the NSEC owner name; `type_bitmap` is the raw bitmap field from NSEC rdata.
-pub fn prove_nodata_nsec(
-    qname_wire: &[u8],
-    nsec_owner: &[u8],
-    type_bitmap: &[u8],
-    qtype: u16,
-) -> bool {
-    // Owner must match the queried name exactly.
-    if !names_equal(nsec_owner, qname_wire) {
-        return false;
-    }
-    // The type must NOT appear in the bitmap.
-    !bitmap_has_type(type_bitmap, qtype)
-}
-
 /// The fields of NSEC rdata (RFC 4034 §4.1) that denial proofs read.
 pub struct NsecRdata<'a> {
     /// Next owner name in the zone's canonical order, uncompressed wire format.
@@ -291,13 +250,5 @@ mod tests {
         let next = b"\x01c\x07example\x00";
         let qname = b"\x01d\x07example\x00";
         assert!(!covers_name(owner, next, qname));
-    }
-
-    #[test]
-    fn prove_nodata_matching_owner_without_type() {
-        let qname = b"\x07example\x00";
-        // Bitmap has only NS (type 2), not A (type 1).
-        let bitmap = &[0x00, 0x01, 0x20u8]; // NS present, A absent
-        assert!(prove_nodata_nsec(qname, qname, bitmap, 1 /* A */));
     }
 }

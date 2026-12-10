@@ -288,7 +288,9 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
                     LogRecord::new(LogLevel::Debug, "DNSSEC chain fetch")
                         .field("qname", qname.clone())
                 });
-                traverser.fetch_chain(&qname, q.record_type).await
+                traverser
+                    .fetch_chain(&qname, q.record_type, response.as_ref())
+                    .await
             }
             None => DnssecChainData::default(),
         };

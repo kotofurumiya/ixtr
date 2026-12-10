@@ -1,15 +1,18 @@
 mod delegation;
+mod denial;
 mod zone_keys;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::dns::dns_message::{DnsMessage, Domain, RecordType};
+use crate::dns::dns_message::{DnsMessage, Domain, RecordType, ResponseCode};
 
 use super::Algorithm;
+use super::alias::{Alias, AliasChain};
 use super::chain::{DnssecChainData, cut_candidates};
 use super::ds::{DigestType, verify_ds};
 use super::trust_anchor::TrustAnchor;
 use delegation::Delegation;
+use denial::DenialRecords;
 use zone_keys::ZoneKeys;
 
 /// The DNSSEC validation state of a cached DNS response (RFC 4035 §4.3).
@@ -73,12 +76,13 @@ impl StandardDnssecValidator {
         Self { trust_anchors }
     }
 
-    /// Validates the `qtype` RRset at `qname` in `response` as of Unix time `now`.
+    /// Validates the answer to a `qtype` query for `qname` in `response` as of
+    /// Unix time `now`.
     ///
-    /// Trust starts at the root keys and moves down one name at a time, following
-    /// the DS answers for every ancestor of `qname` (RFC 4035 §5). The walk stops
-    /// as soon as a signed proof shows an unsigned delegation. Otherwise it ends at
-    /// the zone that serves `qname`, whose keys must have signed the answer.
+    /// The answer may pass through CNAME and DNAME redirections before reaching
+    /// the name that owns the data or its denial, and each of those names can
+    /// belong to a different zone. Every step is judged with the keys of its
+    /// own zone, and the answer is only as trustworthy as its weakest step.
     fn validate_at(
         &self,
         qname: &str,
@@ -87,71 +91,51 @@ impl StandardDnssecValidator {
         chain_data: &DnssecChainData,
         now: u32,
     ) -> ValidationState {
-        let Some(root_response) = chain_data.dnskey_wires.get(".") else {
+        // RFC 8482 lets a server answer ANY with any subset of the data, so no
+        // proof can show that the answer is complete.
+        if qtype == RecordType::ANY {
             return ValidationState::Indeterminate;
-        };
-        let Ok(root_response) = DnsMessage::from_bytes(root_response) else {
-            return ValidationState::Bogus;
-        };
-        let Some(mut keys) = ZoneKeys::authenticate(".", &root_response, now, |key| {
-            self.matches_trust_anchor(".", key)
-        }) else {
-            return ValidationState::Bogus;
-        };
-
-        for name in cut_candidates(qname, qtype) {
-            let Some(ds_response) = chain_data.ds_wires.get(&name) else {
-                return ValidationState::Indeterminate;
-            };
-            let Ok(ds_response) = DnsMessage::from_bytes(ds_response) else {
-                return ValidationState::Bogus;
-            };
-            match Delegation::from_ds_response(&name, &ds_response, &keys, now) {
-                Delegation::NoCut => {}
-                Delegation::Unsigned => return ValidationState::Insecure,
-                Delegation::Unknown => return ValidationState::Indeterminate,
-                Delegation::Unproven => return ValidationState::Bogus,
-                Delegation::Signed(ds_rdata) => {
-                    // RFC 4035 §5.2: a DS RRset this validator cannot use at all
-                    // leaves the child unverifiable, which is treated as unsigned.
-                    let usable: Vec<_> = ds_rdata.iter().filter(|ds| is_usable_ds(ds)).collect();
-                    if usable.is_empty() {
-                        return ValidationState::Insecure;
-                    }
-                    let Some(dnskey_response) = chain_data.dnskey_wires.get(&name) else {
-                        return ValidationState::Indeterminate;
-                    };
-                    let Ok(dnskey_response) = DnsMessage::from_bytes(dnskey_response) else {
-                        return ValidationState::Bogus;
-                    };
-                    let owner = Domain::new(&name).to_canonical_wire();
-                    let child = ZoneKeys::authenticate(&name, &dnskey_response, now, |key| {
-                        usable.iter().any(|ds| verify_ds(&owner, key, ds).is_ok())
-                    });
-                    let Some(child) = child else {
-                        return ValidationState::Bogus;
-                    };
-                    keys = child;
-                }
-            }
         }
+        let root = match self.root_keys(chain_data, now) {
+            Ok(root) => root,
+            Err(state) => return state,
+        };
+        let chain = AliasChain::follow(qname, qtype, &response.answers);
+        let ctx = Walk {
+            root: &root,
+            chain_data,
+            qtype,
+            now,
+        };
 
-        let owner = Domain::new(qname).to_canonical_wire();
-        let has_answer = response
-            .answers
+        let aliases = chain
+            .aliases
             .iter()
-            .any(|rr| rr.record_type == qtype && rr.name.to_canonical_wire() == owner);
-        // Negative answers and CNAME chains need denial-of-existence and per-target
-        // validation, which this validator does not perform; it makes no claim
-        // about them.
-        if !has_answer {
-            return ValidationState::Indeterminate;
-        }
-        if keys.verify_rrset(&response.answers, &owner, qtype, now) {
-            ValidationState::Secure
-        } else {
-            ValidationState::Bogus
-        }
+            .map(|alias| ctx.judge_alias(alias, response));
+        let terminal = match &chain.terminal {
+            Some(name) => ctx.judge_terminal(name, response),
+            None => ValidationState::Indeterminate,
+        };
+        aliases
+            .chain([terminal])
+            .fold(ValidationState::Secure, weakest)
+    }
+
+    /// Authenticates the root DNSKEY RRset against the trust anchors.
+    fn root_keys(
+        &self,
+        chain_data: &DnssecChainData,
+        now: u32,
+    ) -> Result<ZoneKeys, ValidationState> {
+        let response = chain_data
+            .dnskey_wires
+            .get(".")
+            .ok_or(ValidationState::Indeterminate)?;
+        let response = DnsMessage::from_bytes(response).map_err(|_| ValidationState::Bogus)?;
+        ZoneKeys::authenticate(".", &response, now, |key| {
+            self.matches_trust_anchor(".", key)
+        })
+        .ok_or(ValidationState::Bogus)
     }
 
     fn matches_trust_anchor(&self, zone: &str, dnskey_rdata: &[u8]) -> bool {
@@ -159,6 +143,134 @@ impl StandardDnssecValidator {
             .iter()
             .any(|a| a.zone.eq_ignore_ascii_case(zone) && a.dnskey_rdata == dnskey_rdata)
     }
+}
+
+/// The inputs shared by every step of one validation.
+struct Walk<'a> {
+    root: &'a ZoneKeys,
+    chain_data: &'a DnssecChainData,
+    qtype: RecordType,
+    now: u32,
+}
+
+impl Walk<'_> {
+    /// Finds the authenticated keys of the zone that serves `name`.
+    ///
+    /// Trust starts at the root keys and moves down one name at a time,
+    /// following the DS answers for every ancestor of `name` (RFC 4035 §5).
+    /// `Err` carries the final state when the walk cannot reach a signed zone:
+    /// `Insecure` once a signed proof shows an unsigned delegation, and `Bogus`
+    /// or `Indeterminate` when the chain is broken or missing.
+    fn zone_keys(&self, name: &[u8]) -> Result<ZoneKeys, ValidationState> {
+        let name = Domain::from_uncompressed_wire(name).ok_or(ValidationState::Bogus)?;
+        let mut keys: Option<ZoneKeys> = None;
+        for candidate in cut_candidates(&name, self.qtype) {
+            let parent = keys.as_ref().unwrap_or(self.root);
+            let ds_response = self
+                .chain_data
+                .ds_wires
+                .get(&candidate)
+                .ok_or(ValidationState::Indeterminate)?;
+            let ds_response =
+                DnsMessage::from_bytes(ds_response).map_err(|_| ValidationState::Bogus)?;
+            match Delegation::from_ds_response(&candidate, &ds_response, parent, self.now) {
+                Delegation::NoCut => {}
+                Delegation::Nonexistent => break,
+                Delegation::Unsigned => return Err(ValidationState::Insecure),
+                Delegation::Unknown => return Err(ValidationState::Indeterminate),
+                Delegation::Unproven => return Err(ValidationState::Bogus),
+                Delegation::Signed(ds_rdata) => {
+                    keys = Some(self.child_keys(&candidate, &ds_rdata)?);
+                }
+            }
+        }
+        Ok(match keys {
+            Some(keys) => keys,
+            None => self.root.clone(),
+        })
+    }
+
+    /// Authenticates the DNSKEY RRset of `zone` with the DS rdata its parent
+    /// signed for it.
+    fn child_keys(&self, zone: &str, ds_rdata: &[Vec<u8>]) -> Result<ZoneKeys, ValidationState> {
+        // RFC 4035 §5.2: a DS RRset this validator cannot use at all leaves the
+        // child unverifiable, which is treated as unsigned.
+        let usable: Vec<_> = ds_rdata.iter().filter(|ds| is_usable_ds(ds)).collect();
+        if usable.is_empty() {
+            return Err(ValidationState::Insecure);
+        }
+        let response = self
+            .chain_data
+            .dnskey_wires
+            .get(zone)
+            .ok_or(ValidationState::Indeterminate)?;
+        let response = DnsMessage::from_bytes(response).map_err(|_| ValidationState::Bogus)?;
+        let owner = Domain::new(zone).to_canonical_wire();
+        ZoneKeys::authenticate(zone, &response, self.now, |key| {
+            usable.iter().any(|ds| verify_ds(&owner, key, ds).is_ok())
+        })
+        .ok_or(ValidationState::Bogus)
+    }
+
+    /// Judges one redirection of the answer.
+    ///
+    /// A CNAME must be signed by the zone of its owner. A CNAME synthesized
+    /// from a DNAME carries no signature of its own (RFC 6672 §5.3.1), so the
+    /// DNAME that produced it must be signed instead; [`AliasChain`] has
+    /// already checked that the redirection follows from it.
+    fn judge_alias(&self, alias: &Alias, response: &DnsMessage) -> ValidationState {
+        let keys = match self.zone_keys(&alias.owner) {
+            Ok(keys) => keys,
+            Err(state) => return state,
+        };
+        let signed = match &alias.dname {
+            Some(dname) => keys.verify_answer(response, dname, RecordType::DNAME, self.now),
+            None => keys.verify_answer(response, &alias.owner, RecordType::CNAME, self.now),
+        };
+        if signed {
+            ValidationState::Secure
+        } else {
+            ValidationState::Bogus
+        }
+    }
+
+    /// Judges the data, or the denial of it, at `name`, where the answer's
+    /// redirections end.
+    fn judge_terminal(&self, name: &[u8], response: &DnsMessage) -> ValidationState {
+        let keys = match self.zone_keys(name) {
+            Ok(keys) => keys,
+            Err(state) => return state,
+        };
+        let has_answer = response
+            .answers
+            .iter()
+            .any(|rr| rr.record_type == self.qtype && rr.name.to_canonical_wire() == name);
+        if has_answer {
+            return if keys.verify_answer(response, name, self.qtype, self.now) {
+                ValidationState::Secure
+            } else {
+                ValidationState::Bogus
+            };
+        }
+        let denial = DenialRecords::collect(&response.authority, &keys, self.now);
+        match response.header.response_code {
+            ResponseCode::NoError => denial.nodata(name, self.qtype),
+            ResponseCode::NameError => denial.nxdomain(name),
+            _ => ValidationState::Indeterminate,
+        }
+    }
+}
+
+/// Returns the less trustworthy of two states, for an answer that depends on
+/// both: Bogus, then Indeterminate, then Insecure, then Secure.
+fn weakest(a: ValidationState, b: ValidationState) -> ValidationState {
+    let rank = |state: ValidationState| match state {
+        ValidationState::Secure => 0,
+        ValidationState::Insecure => 1,
+        ValidationState::Indeterminate => 2,
+        ValidationState::Bogus => 3,
+    };
+    if rank(b) > rank(a) { b } else { a }
 }
 
 /// Whether this validator implements both the key algorithm and the digest type
