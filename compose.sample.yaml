@@ -14,14 +14,17 @@ services:
       # DNS query processing
       # IXTR_DNS_ENABLE_ANY_QUERY: "false"  # RFC 8482 deprecated QTYPE=ANY; raises amplification risk
 
+      # Rate limiting (counts every UDP datagram and every TCP message)
+      # IXTR_DNS_RATE_LIMIT_IP_RPS: "100"  # queries/sec per IPv4 address or IPv6 /64; 0 = unlimited
+      # IXTR_DNS_RATE_LIMIT_SLIP: "2"      # every Nth over-limit UDP query gets a truncated reply; 0 = drop all
+
       # UDP transport
       IXTR_DNS_BIND_HOST: "0.0.0.0"
       IXTR_DNS_BIND_PORT: "53"
       # IXTR_DNS_MAX_THREADS: "4"          # worker threads for DNS listeners
-      # IXTR_UDP_CONCURRENT_MAX: "4096"    # max in-flight UDP queries
+      # IXTR_UDP_CONCURRENT_MAX: "4096"    # max UDP queries processed outside the receive loop
       # IXTR_UDP_READ_TIMEOUT_MS: "500"    # UDP read timeout
       # IXTR_UDP_SEND_WORKERS: "2"         # auto = (threads / 2).max(1)
-      # IXTR_DNS_RATE_LIMIT_IP_RPS: "100"  # queries/sec per source IP; 0 = unlimited
 
       # TCP transport (shares bind host/port with UDP)
       # IXTR_TCP_READ_TIMEOUT_MS: "500"     # TCP read timeout
@@ -32,11 +35,14 @@ services:
       # IXTR_RESOLVER_MODE: "off"                      # off | forwarding | iterative
       # IXTR_RESOLVER_UPSTREAMS: "8.8.8.8,1.1.1.1:53"  # comma-separated, forwarding mode only
       # IXTR_RESOLVER_SOCKET_POOL_PER_THREAD: "8"      # upstream sockets per thread
-      # IXTR_RESOLVER_SOCKET_POOL_MAX: ""              # cap on total upstream sockets; empty = unlimited
-      # IXTR_RESOLVER_ROOT_HINTS_PATH: ""              # zone file path or URL, iterative mode only
+      # IXTR_RESOLVER_SOCKET_POOL_MAX: "64"            # cap on total upstream sockets; unset = unlimited
+      # IXTR_RESOLVER_ROOT_HINTS_PATH: ""              # zone file path or URL, required in iterative mode
+      # IXTR_RESOLVER_UPSTREAM_TIMEOUT_MS: "5000"      # wait for each upstream reply
+      # IXTR_RESOLVER_FAILURE_CACHE_SEC: "5"           # answer SERVFAIL without retrying after a failure; doubles per failure
+      # IXTR_RESOLVER_FAILURE_CACHE_MAX_SEC: "300"     # upper bound of the failure cache; at most 300 (RFC 9520)
       # IXTR_RESOLVER_CACHE_ENABLE: "true"             # cache upstream responses
-      # IXTR_RESOLVER_CACHE_POSITIVE_TTL_SEC: ""       # override positive cache TTL
-      # IXTR_RESOLVER_CACHE_NEGATIVE_TTL_SEC: ""       # override negative cache TTL
+      # IXTR_RESOLVER_CACHE_POSITIVE_TTL_SEC: "300"    # override positive cache retention; unset = record TTL
+      # IXTR_RESOLVER_CACHE_NEGATIVE_TTL_SEC: "60"     # override negative cache retention; unset = SOA minimum
       # IXTR_DNSSEC_VALIDATE: "true"                   # validate DNSSEC signatures
 
       # HTTP REST API
