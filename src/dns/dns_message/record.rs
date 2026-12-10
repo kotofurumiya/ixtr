@@ -265,6 +265,16 @@ impl std::str::FromStr for RecordType {
 }
 
 impl RecordType {
+    /// Reports whether this type carries DNSSEC proof material (signatures and
+    /// denial-of-existence records) that RFC 4035 §3.2.1 withholds from requesters
+    /// that did not set the DO bit.
+    pub fn is_dnssec_proof(self) -> bool {
+        matches!(
+            self,
+            RecordType::RRSIG | RecordType::NSEC | RecordType::NSEC3
+        )
+    }
+
     /// Converts a numeric wire-format type code to a `RecordType`.
     ///
     /// Unknown codes are returned as `Unknown(v)` rather than erroring so that

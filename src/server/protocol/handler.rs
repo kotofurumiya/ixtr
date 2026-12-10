@@ -27,22 +27,15 @@ use crate::utils::metrics::MetricsHandle;
 
 use super::Transport;
 
-/// Result of [`QueryHandler::handle`]: the client-facing wire bytes, plus the untruncated
-/// upstream response to cache when this call performed a fresh forward.
-pub struct HandledResponse {
-    pub client_bytes: Vec<u8>,
-    pub upstream_for_cache: Option<Vec<u8>>,
-}
-
-impl HandledResponse {
-    /// Builds a response with no cache write-back, for cache hits and locally
-    /// synthesized responses (errors, negative answers, no-resolver NXDOMAIN).
-    fn client_only(client_bytes: Vec<u8>) -> Self {
-        Self {
-            client_bytes,
-            upstream_for_cache: None,
-        }
-    }
+/// Outcome of [`QueryHandler::handle`].
+pub enum HandleOutcome {
+    /// Wire bytes ready to send to the client.
+    Reply(Vec<u8>),
+    /// A fresh upstream answer, without OPT and with AD cleared. It has not been
+    /// judged yet: the caller validates it, optionally caches it, and builds the
+    /// client reply with [`QueryHandler::serve_wire`]. Answering before validation
+    /// would let a forged or tampered answer reach the client (RFC 4035 §4.3).
+    Upstream(RawDnsWire),
 }
 
 /// Handles DNS query processing: request validation, response assembly, and upstream forwarding.
@@ -109,29 +102,25 @@ impl<R: Resolve> QueryHandler<R> {
     /// - `LookupResult::Nxdomain { wire: None }` / `Nodata` - synthetic negative response.
     /// - `LookupResult::Miss` - forward to upstream or return NXDOMAIN when no resolver.
     ///
-    /// Returns the client-facing wire bytes, plus the untruncated upstream response to
-    /// cache on a fresh forward. Truncation is per-client and must never reach the cache.
+    /// Every path except a successful forward yields [`HandleOutcome::Reply`]. A
+    /// successful forward yields [`HandleOutcome::Upstream`], which the caller must
+    /// validate before anything reaches the client.
     pub async fn handle(
         &self,
         request: &DnsMessage,
-        raw: &[u8],
         cache_hit: LookupResult,
         transport: Transport,
-    ) -> HandledResponse {
+    ) -> HandleOutcome {
         // Validate: reject malformed or unsupported requests before any cache/upstream work.
         if let Err(rcode) = self.check_request(request) {
-            return HandledResponse::client_only(
+            return HandleOutcome::Reply(
                 RawDnsWire::build_error_response(request, rcode)
                     .as_ref()
                     .to_vec(),
             );
         }
 
-        let ctx = ResponseContext {
-            edns_payload: request.edns_payload_size(),
-            transport,
-            tcp_keepalive_100ms: self.tcp_keepalive_100ms,
-        };
+        let ctx = self.response_context(request, transport);
 
         // Dispatch on wire availability: Nxdomain-with-wire reuses the positive-hit
         // path because the wire bytes already carry the correct RCODE. Only synthetic
@@ -139,15 +128,20 @@ impl<R: Resolve> QueryHandler<R> {
         match cache_hit {
             LookupResult::RawWire {
                 wire,
+                without_proof,
                 state,
                 elapsed_secs,
             } => {
-                return HandledResponse::client_only(self.serve_cache_hit_wire(
+                let wire = match without_proof {
+                    Some(w) if !request.dnssec_ok() => w,
+                    _ => wire,
+                };
+                return HandleOutcome::Reply(self.serve_wire(
                     &wire,
                     request,
                     state,
                     elapsed_secs,
-                    &ctx,
+                    transport,
                 ));
             }
             LookupResult::Nxdomain {
@@ -156,12 +150,12 @@ impl<R: Resolve> QueryHandler<R> {
                 elapsed_secs,
                 ..
             } => {
-                return HandledResponse::client_only(self.serve_cache_hit_wire(
+                return HandleOutcome::Reply(self.serve_wire(
                     &wire,
                     request,
                     validation_state,
                     elapsed_secs,
-                    &ctx,
+                    transport,
                 ));
             }
             LookupResult::Nxdomain {
@@ -170,12 +164,12 @@ impl<R: Resolve> QueryHandler<R> {
                 let mut response = DnsMessage::response_to(request, self.resolver.is_some());
                 response.header.response_code = ResponseCode::NameError;
                 response.attach_soa_authority(soa);
-                return HandledResponse::client_only(finalize_response(response, &ctx));
+                return HandleOutcome::Reply(finalize_response(response, &ctx));
             }
             LookupResult::Nodata { soa } => {
                 let mut response = DnsMessage::response_to(request, self.resolver.is_some());
                 response.attach_soa_authority(soa);
-                return HandledResponse::client_only(finalize_response(response, &ctx));
+                return HandleOutcome::Reply(finalize_response(response, &ctx));
             }
             // Cache miss - fall through to upstream forwarding.
             LookupResult::Miss => {}
@@ -186,12 +180,17 @@ impl<R: Resolve> QueryHandler<R> {
             // No resolver: surface a local NXDOMAIN (no authoritative data available).
             let mut response = DnsMessage::response_to(request, false);
             response.header.response_code = ResponseCode::NameError;
-            return HandledResponse::client_only(finalize_response(response, &ctx));
+            return HandleOutcome::Reply(finalize_response(response, &ctx));
         };
 
-        // Transparently forward to upstream; the server layer will cache the result.
+        // Always ask upstream for DNSSEC records, whatever the client sent: local
+        // validation needs the signatures, and the answer is cached for clients that
+        // do set DO. Records a DO=0 client must not see are removed in `serve_wire`.
+        let mut upstream_query = request.clone();
+        upstream_query.request_dnssec_records(SERVER_UDP_PAYLOAD_SIZE);
+
         let upstream_start = Instant::now();
-        let upstream_result = resolver.forward(raw).await;
+        let upstream_result = resolver.forward(&upstream_query.to_bytes()).await;
         if let Some(metrics) = &self.metrics {
             let outcome = if upstream_result.is_ok() {
                 UpstreamOutcome::Success
@@ -209,49 +208,38 @@ impl<R: Resolve> QueryHandler<R> {
                 upstream_start.elapsed().as_secs_f64(),
             );
         }
-        match upstream_result {
-            Ok(upstream_bytes) => {
-                // Strip OPT from the upstream response when the client did not send EDNS.
-                // RFC 6891 §7: "If an OPT record is not present in a request … the server
-                // SHOULD NOT include an OPT record in its response."
-                // Upstream servers may include OPT unconditionally regardless of the query.
-                //
-                // `cached` stays untruncated for the cache; `finalize_response` truncates
-                // a separate copy for this client's EDNS buffer size.
-                let cached = if ctx.edns_payload.is_none() {
-                    match DnsMessage::from_bytes(&upstream_bytes) {
-                        Ok(mut msg) => {
-                            msg.strip_opt();
-                            msg.to_bytes()
-                        }
-                        Err(_) => upstream_bytes,
-                    }
-                } else {
-                    // Preserve upstream AD bit: a DNS proxy MUST pass AD through (RFC 5625 §5.5).
-                    // Callers that perform local validation will override the state before caching.
-                    upstream_bytes
-                };
 
-                let client_bytes = match DnsMessage::from_bytes(&cached) {
-                    Ok(msg) => finalize_response(msg, &ctx),
-                    Err(_) => cached.clone(),
-                };
-
-                HandledResponse {
-                    client_bytes,
-                    upstream_for_cache: Some(cached),
-                }
+        let upstream_msg = upstream_result
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| DnsMessage::from_bytes(&bytes).map_err(|e| e.to_string()));
+        match upstream_msg {
+            Ok(mut msg) => {
+                // OPT describes the upstream hop and is rebuilt per client in
+                // `serve_wire`. AD is cleared because only this server's own
+                // validation may set it (RFC 4035 §3.2.3, RFC 6840 §5.8).
+                msg.strip_opt();
+                let mut wire = RawDnsWire::from(msg);
+                wire.clear_authentic_data();
+                HandleOutcome::Upstream(wire)
             }
-            Err(e) => {
+            Err(error) => {
                 self.logger.log(
                     LogRecord::new(LogLevel::Warn, "upstream resolver failed")
-                        .field("error", e.to_string()),
+                        .field("error", error),
                 );
-                // Downgrade to SERVFAIL when all upstreams are exhausted.
                 let mut fail = DnsMessage::response_to(request, true);
                 fail.header.response_code = ResponseCode::ServerFailure;
-                HandledResponse::client_only(finalize_response(fail, &ctx))
+                HandleOutcome::Reply(finalize_response(fail, &ctx))
             }
+        }
+    }
+
+    /// Collects the per-client EDNS and transport parameters that shape a reply.
+    fn response_context(&self, request: &DnsMessage, transport: Transport) -> ResponseContext {
+        ResponseContext {
+            edns_payload: request.edns_payload_size(),
+            transport,
+            tcp_keepalive_100ms: self.tcp_keepalive_100ms,
         }
     }
 
@@ -309,20 +297,30 @@ impl<R: Resolve> QueryHandler<R> {
         Ok(())
     }
 
-    /// Serves a wire-based cache hit: patches TXID/RA/RD/CD/AD and applies EDNS.
+    /// Builds the client reply for a complete response wire, either from the cache
+    /// or freshly forwarded, given the DNSSEC verdict this server reached for it.
     ///
-    /// Used for positive hits and Nxdomain-with-wire; both carry fully formed wire
-    /// bytes that only need per-client header patches rather than a full rebuild.
-    fn serve_cache_hit_wire(
+    /// Patches the header for this client, sets AD only for a `Secure` verdict,
+    /// answers SERVFAIL for a `Bogus` verdict unless the client set CD (RFC 4035
+    /// §3.2.2), removes DNSSEC proof records when the client did not set DO
+    /// (RFC 4035 §3.2.1), and applies the client's EDNS and UDP size limits.
+    /// `elapsed_secs` is how long the wire has been cached; pass 0 for a fresh one.
+    pub fn serve_wire(
         &self,
         wire: &RawDnsWire,
         request: &DnsMessage,
         state: ValidationState,
         elapsed_secs: u32,
-        ctx: &ResponseContext,
+        transport: Transport,
     ) -> Vec<u8> {
+        let ctx = self.response_context(request, transport);
         let has_resolver = self.resolver.is_some();
         let mut w = wire.clone();
+        if !request.dnssec_ok()
+            && let Some(question) = request.questions.first()
+        {
+            w.strip_dnssec_records(question.record_type);
+        }
         // RFC 1035 §3.2.1: show the client how much of the original TTL has already
         // elapsed since this response was cached, rather than the full value every time.
         w.decrement_ttls(elapsed_secs);
@@ -337,15 +335,15 @@ impl<R: Resolve> QueryHandler<R> {
         // Always clear AD first; conditionally re-set it below for Secure responses.
         w.clear_authentic_data();
 
-        // Set AD (Authentic Data) only when a resolver is present and the upstream validated
-        // the chain of trust. A standalone authoritative server MUST NOT set AD on its own
-        // answers (RFC 4035 §3.1.6).
+        // Set AD (Authentic Data) only when a resolver is present and this server's own
+        // validation found the chain of trust intact. A standalone authoritative server
+        // MUST NOT set AD on its own answers (RFC 4035 §3.1.6).
         match state {
             // Bogus: return SERVFAIL unless the client set CD=1 to bypass validation (RFC 4035 §3.2.2).
             ValidationState::Bogus if !request.header.checking_disabled => {
                 let mut fail = DnsMessage::response_to(request, has_resolver);
                 fail.header.response_code = ResponseCode::ServerFailure;
-                return finalize_response(fail, ctx);
+                return finalize_response(fail, &ctx);
             }
             // Only set AD when a resolver is present; a proxy without a resolver has
             // no validation authority and must not claim the chain of trust.
@@ -381,6 +379,16 @@ mod tests {
     use crate::utils::logger::NoopLogger;
     use std::sync::Arc;
 
+    impl HandleOutcome {
+        /// Unwraps a reply, failing the test when the handler forwarded instead.
+        fn into_reply(self) -> Vec<u8> {
+            match self {
+                HandleOutcome::Reply(bytes) => bytes,
+                HandleOutcome::Upstream(_) => panic!("expected a reply, got an upstream wire"),
+            }
+        }
+    }
+
     fn make_handler() -> QueryHandler<NoopResolver> {
         // Use 50 × 100ms = 5 s as the default TCP keepalive for tests.
         QueryHandler::new(None, Arc::new(NoopLogger)).with_tcp_keepalive_100ms(50)
@@ -412,12 +420,11 @@ mod tests {
         let handler = make_handler();
         let mut msg = make_query("example.com", RecordType::A);
         msg.header.query_response = true;
-        let raw = msg.to_bytes();
 
         let response_bytes = handler
-            .handle(&msg, &raw, LookupResult::Miss, Transport::Udp)
+            .handle(&msg, LookupResult::Miss, Transport::Udp)
             .await
-            .client_bytes;
+            .into_reply();
         let response = DnsMessage::from_bytes(&response_bytes).unwrap();
         assert_eq!(response.header.response_code, ResponseCode::FormatError);
     }
@@ -428,12 +435,11 @@ mod tests {
         let handler = make_handler();
         let mut msg = make_query("example.com", RecordType::A);
         msg.header.opcode = Opcode::Status;
-        let raw = msg.to_bytes();
 
         let response_bytes = handler
-            .handle(&msg, &raw, LookupResult::Miss, Transport::Udp)
+            .handle(&msg, LookupResult::Miss, Transport::Udp)
             .await
-            .client_bytes;
+            .into_reply();
         let response = DnsMessage::from_bytes(&response_bytes).unwrap();
         assert_eq!(response.header.response_code, ResponseCode::NotImplemented);
     }
@@ -448,7 +454,6 @@ mod tests {
 
         let handler = make_handler();
         let msg = make_query("example.com", RecordType::A);
-        let raw = msg.to_bytes();
 
         // Build a wire response that includes an A record answer.
         let answer = DnsResourceRecord::new(
@@ -471,14 +476,15 @@ mod tests {
         let wire = Arc::new(RawDnsWire::from(cached_msg));
         let cache_hit = LookupResult::RawWire {
             wire,
+            without_proof: None,
             state: Default::default(),
             elapsed_secs: 0,
         };
 
         let response_bytes = handler
-            .handle(&msg, &raw, cache_hit, Transport::Udp)
+            .handle(&msg, cache_hit, Transport::Udp)
             .await
-            .client_bytes;
+            .into_reply();
         let response = DnsMessage::from_bytes(&response_bytes).unwrap();
         assert_eq!(response.header.response_code, ResponseCode::NoError);
         assert_eq!(response.answers.len(), 1);
@@ -490,7 +496,6 @@ mod tests {
     async fn handle_serves_nxdomain_hit() {
         let handler = make_handler();
         let msg = make_query("gone.example.com", RecordType::A);
-        let raw = msg.to_bytes();
 
         let cache_hit = LookupResult::Nxdomain {
             wire: None,
@@ -499,9 +504,9 @@ mod tests {
             elapsed_secs: 0,
         };
         let response_bytes = handler
-            .handle(&msg, &raw, cache_hit, Transport::Udp)
+            .handle(&msg, cache_hit, Transport::Udp)
             .await
-            .client_bytes;
+            .into_reply();
         let response = DnsMessage::from_bytes(&response_bytes).unwrap();
         assert_eq!(response.header.response_code, ResponseCode::NameError);
         assert!(response.answers.is_empty());
@@ -512,13 +517,12 @@ mod tests {
     async fn handle_serves_nodata_hit() {
         let handler = make_handler();
         let msg = make_query("nodata.example.com", RecordType::AAAA);
-        let raw = msg.to_bytes();
 
         let cache_hit = LookupResult::Nodata { soa: None };
         let response_bytes = handler
-            .handle(&msg, &raw, cache_hit, Transport::Udp)
+            .handle(&msg, cache_hit, Transport::Udp)
             .await
-            .client_bytes;
+            .into_reply();
         let response = DnsMessage::from_bytes(&response_bytes).unwrap();
         assert_eq!(response.header.response_code, ResponseCode::NoError);
         assert!(response.answers.is_empty());
@@ -529,12 +533,11 @@ mod tests {
     async fn handle_cache_miss_no_resolver_returns_nxdomain() {
         let handler = make_handler();
         let msg = make_query("notfound.example.com", RecordType::A);
-        let raw = msg.to_bytes();
 
         let response_bytes = handler
-            .handle(&msg, &raw, LookupResult::Miss, Transport::Udp)
+            .handle(&msg, LookupResult::Miss, Transport::Udp)
             .await
-            .client_bytes;
+            .into_reply();
         let response = DnsMessage::from_bytes(&response_bytes).unwrap();
         assert_eq!(response.header.response_code, ResponseCode::NameError);
         assert!(response.answers.is_empty());
@@ -548,7 +551,6 @@ mod tests {
         use crate::utils::metrics::MetricsRegistry;
 
         let msg = make_query("upstream-metrics.example.com", RecordType::A);
-        let raw = msg.to_bytes();
         let upstream_response = DnsMessage::a_response(
             msg.header.id,
             "upstream-metrics.example.com",
@@ -565,7 +567,7 @@ mod tests {
             .with_metrics(handle);
 
         handler
-            .handle(&msg, &raw, LookupResult::Miss, Transport::Udp)
+            .handle(&msg, LookupResult::Miss, Transport::Udp)
             .await;
 
         registry.join().await;
@@ -596,14 +598,17 @@ mod tests {
         let msg = make_query("example.com", RecordType::A);
         let mut response = msg.clone();
         response.header.query_response = true;
-        response.header.answer_count = 1;
-        response.answers.push(DnsResourceRecord::new(
-            Domain::new("example.com"),
-            RecordType::A,
-            RecordClass::IN,
-            300,
-            vec![1, 2, 3, 4],
-        ));
+        // Five A records serialize to well over 64 bytes.
+        for i in 0..5u8 {
+            response.answers.push(DnsResourceRecord::new(
+                Domain::new("example.com"),
+                RecordType::A,
+                RecordClass::IN,
+                300,
+                vec![1, 2, 3, i],
+            ));
+        }
+        response.header.answer_count = response.answers.len() as u16;
 
         // Advertise a tiny EDNS payload size (64 bytes) to force truncation.
         let ctx = ResponseContext {
@@ -674,7 +679,6 @@ mod tests {
         // Advertise a small EDNS buffer so the client-facing response gets truncated.
         msg.additional.push(DnsResourceRecord::edns_opt(64, None));
         msg.header.additional_count = 1;
-        let raw = msg.to_bytes();
 
         // Build an upstream response with enough records to exceed both the
         // client's 64-byte buffer and the server's 1232-byte cap.
@@ -694,27 +698,33 @@ mod tests {
 
         let handler =
             QueryHandler::new(Some(resolver), Arc::new(NoopLogger)).with_tcp_keepalive_100ms(50);
-        let handled = handler
-            .handle(&msg, &raw, LookupResult::Miss, Transport::Udp)
-            .await;
+        let HandleOutcome::Upstream(wire) = handler
+            .handle(&msg, LookupResult::Miss, Transport::Udp)
+            .await
+        else {
+            panic!("a successful forward must hand the upstream wire back for validation");
+        };
 
-        let client_msg = DnsMessage::from_bytes(&handled.client_bytes).unwrap();
+        let cached_msg = DnsMessage::from_bytes(wire.as_ref()).unwrap();
+        assert_eq!(
+            cached_msg.answers.len(),
+            80,
+            "the upstream wire must retain every record, not the client-truncated view"
+        );
+
+        let client_bytes = handler.serve_wire(
+            &wire,
+            &msg,
+            ValidationState::Indeterminate,
+            0,
+            Transport::Udp,
+        );
+        let client_msg = DnsMessage::from_bytes(&client_bytes).unwrap();
         assert!(
             client_msg.header.truncation,
             "client response must be truncated: it exceeds the client's advertised buffer"
         );
         assert!(client_msg.answers.is_empty());
-
-        let cached_bytes = handled
-            .upstream_for_cache
-            .expect("a fresh upstream forward must return bytes to cache");
-        let cached_msg = DnsMessage::from_bytes(&cached_bytes).unwrap();
-        assert_eq!(
-            cached_msg.answers.len(),
-            80,
-            "the cached response must retain every record from upstream, not the \
-             client-truncated view"
-        );
     }
 
     /// AXFR queries are rejected with NOTIMPL.
@@ -722,12 +732,11 @@ mod tests {
     async fn handle_rejects_axfr_with_notimpl() {
         let handler = make_handler();
         let msg = make_query("example.com", RecordType::AXFR);
-        let raw = msg.to_bytes();
 
         let response_bytes = handler
-            .handle(&msg, &raw, LookupResult::Miss, Transport::Udp)
+            .handle(&msg, LookupResult::Miss, Transport::Udp)
             .await
-            .client_bytes;
+            .into_reply();
         let response = DnsMessage::from_bytes(&response_bytes).unwrap();
         assert_eq!(response.header.response_code, ResponseCode::NotImplemented);
     }
@@ -737,12 +746,11 @@ mod tests {
     async fn handle_rejects_ixfr_with_notimpl() {
         let handler = make_handler();
         let msg = make_query("example.com", RecordType::IXFR);
-        let raw = msg.to_bytes();
 
         let response_bytes = handler
-            .handle(&msg, &raw, LookupResult::Miss, Transport::Udp)
+            .handle(&msg, LookupResult::Miss, Transport::Udp)
             .await
-            .client_bytes;
+            .into_reply();
         let response = DnsMessage::from_bytes(&response_bytes).unwrap();
         assert_eq!(response.header.response_code, ResponseCode::NotImplemented);
     }
@@ -752,12 +760,11 @@ mod tests {
     async fn handle_rejects_any_when_disabled() {
         let handler = make_handler(); // enable_any_query = false
         let msg = make_query("example.com", RecordType::ANY);
-        let raw = msg.to_bytes();
 
         let response_bytes = handler
-            .handle(&msg, &raw, LookupResult::Miss, Transport::Udp)
+            .handle(&msg, LookupResult::Miss, Transport::Udp)
             .await
-            .client_bytes;
+            .into_reply();
         let response = DnsMessage::from_bytes(&response_bytes).unwrap();
         assert_eq!(response.header.response_code, ResponseCode::NotImplemented);
     }
@@ -769,13 +776,12 @@ mod tests {
             .with_tcp_keepalive_100ms(50)
             .with_any_query_enabled(true);
         let msg = make_query("example.com", RecordType::ANY);
-        let raw = msg.to_bytes();
 
         // No resolver configured: falls through to NXDOMAIN, not NOTIMPL.
         let response_bytes = handler
-            .handle(&msg, &raw, LookupResult::Miss, Transport::Udp)
+            .handle(&msg, LookupResult::Miss, Transport::Udp)
             .await
-            .client_bytes;
+            .into_reply();
         let response = DnsMessage::from_bytes(&response_bytes).unwrap();
         assert_ne!(response.header.response_code, ResponseCode::NotImplemented);
     }
@@ -812,12 +818,11 @@ mod tests {
             authority: vec![],
             additional: vec![],
         };
-        let raw = msg.to_bytes();
 
         let response_bytes = handler
-            .handle(&msg, &raw, LookupResult::Miss, Transport::Udp)
+            .handle(&msg, LookupResult::Miss, Transport::Udp)
             .await
-            .client_bytes;
+            .into_reply();
         let response = DnsMessage::from_bytes(&response_bytes).unwrap();
         assert_eq!(
             response.header.response_code,
@@ -861,12 +866,11 @@ mod tests {
             authority: vec![],
             additional: vec![make_opt(), make_opt()],
         };
-        let raw = msg.to_bytes();
 
         let response_bytes = handler
-            .handle(&msg, &raw, LookupResult::Miss, Transport::Udp)
+            .handle(&msg, LookupResult::Miss, Transport::Udp)
             .await
-            .client_bytes;
+            .into_reply();
         let response = DnsMessage::from_bytes(&response_bytes).unwrap();
         assert_eq!(
             response.header.response_code,
@@ -882,7 +886,6 @@ mod tests {
 
         let handler = make_handler(); // no resolver
         let msg = make_query("example.com", RecordType::A);
-        let raw = msg.to_bytes();
 
         let mut resp_header = DnsHeader::new();
         resp_header.query_response = true;
@@ -903,14 +906,15 @@ mod tests {
         let wire = Arc::new(RawDnsWire::from(cached_msg));
         let cache_hit = LookupResult::RawWire {
             wire,
+            without_proof: None,
             state: ValidationState::Secure,
             elapsed_secs: 0,
         };
 
         let bytes = handler
-            .handle(&msg, &raw, cache_hit, Transport::Udp)
+            .handle(&msg, cache_hit, Transport::Udp)
             .await
-            .client_bytes;
+            .into_reply();
         let response = DnsMessage::from_bytes(&bytes).unwrap();
         assert!(
             !response.header.authentic_data,
@@ -925,7 +929,6 @@ mod tests {
 
         let handler = make_handler();
         let msg = make_query("bogus.example.com", RecordType::A);
-        let raw = msg.to_bytes();
 
         let mut resp_header = DnsHeader::new();
         resp_header.query_response = true;
@@ -939,14 +942,15 @@ mod tests {
         let wire = Arc::new(RawDnsWire::from(cached_msg));
         let cache_hit = LookupResult::RawWire {
             wire,
+            without_proof: None,
             state: ValidationState::Bogus,
             elapsed_secs: 0,
         };
 
         let bytes = handler
-            .handle(&msg, &raw, cache_hit, Transport::Udp)
+            .handle(&msg, cache_hit, Transport::Udp)
             .await
-            .client_bytes;
+            .into_reply();
         let response = DnsMessage::from_bytes(&bytes).unwrap();
         assert_eq!(
             response.header.response_code,

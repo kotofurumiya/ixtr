@@ -1,6 +1,6 @@
 use std::io;
 
-use crate::dns::dns_message::{DnsMessage, ResponseCode};
+use crate::dns::dns_message::{DnsMessage, RecordType, ResponseCode};
 
 /// A DNS response in raw wire format, stored as a contiguous byte buffer.
 ///
@@ -413,6 +413,58 @@ impl RawDnsWire {
         }
     }
 
+    /// Reports whether any resource record is an RRSIG, NSEC or NSEC3 record, the
+    /// types withheld from requesters that did not set DO (RFC 4035 §3.2.1).
+    ///
+    /// Scans record types without decoding names. A malformed message reports
+    /// `true` so that callers fall back to the decoding path rather than serve
+    /// bytes they could not inspect.
+    pub fn carries_dnssec_proof(&self) -> bool {
+        let msg = &*self.buffer;
+        let scan = || -> Option<bool> {
+            if msg.len() < 12 {
+                return None;
+            }
+            let qd_count = u16::from_be_bytes([msg[4], msg[5]]) as usize;
+            let rr_count = [6, 8, 10]
+                .iter()
+                .map(|&i| u16::from_be_bytes([msg[i], msg[i + 1]]) as usize)
+                .sum::<usize>();
+            let mut pos = 12;
+            for _ in 0..qd_count {
+                pos = skip_name(msg, pos)?;
+                pos = pos.checked_add(4).filter(|&p| p <= msg.len())?;
+            }
+            for _ in 0..rr_count {
+                let after_name = skip_name(msg, pos)?;
+                let rtype = u16::from_be_bytes([*msg.get(after_name)?, *msg.get(after_name + 1)?]);
+                if RecordType::from_u16(rtype).is_dnssec_proof() {
+                    return Some(true);
+                }
+                pos = skip_rr(msg, pos)?;
+            }
+            Some(false)
+        };
+        scan().unwrap_or(true)
+    }
+
+    /// Removes DNSSEC proof records for a requester that did not set DO, following
+    /// [`DnsMessage::strip_dnssec_records`].
+    ///
+    /// Re-encodes the message only when it carries such records, because removing a
+    /// record in place would invalidate compression pointers that follow it. A
+    /// message that fails to decode is left unchanged.
+    pub fn strip_dnssec_records(&mut self, qtype: RecordType) {
+        if !self.carries_dnssec_proof() {
+            return;
+        }
+        let Ok(mut msg) = DnsMessage::from_bytes(&self.buffer) else {
+            return;
+        };
+        msg.strip_dnssec_records(qtype);
+        self.buffer = msg.to_bytes().into_boxed_slice();
+    }
+
     /// Extracts the negative TTL from the SOA record in the Authority section.
     ///
     /// Returns `fallback_ttl` when the Authority section contains no SOA record
@@ -632,6 +684,56 @@ mod tests {
         DnsHeader, DnsMessage, DnsQuestion, DnsResourceRecord, Domain, RecordClass, RecordType,
         ResponseCode,
     };
+
+    fn wire_with_answers(types: &[RecordType]) -> RawDnsWire {
+        let mut msg = DnsMessage::query(1, "example.com", RecordType::A);
+        msg.header.query_response = true;
+        msg.answers = types
+            .iter()
+            .map(|&t| {
+                DnsResourceRecord::new(
+                    Domain::new("example.com"),
+                    t,
+                    RecordClass::IN,
+                    300,
+                    vec![0; 4],
+                )
+            })
+            .collect();
+        msg.header.answer_count = msg.answers.len() as u16;
+        RawDnsWire::from(msg)
+    }
+
+    #[test]
+    fn carries_dnssec_proof_detects_rrsig() {
+        assert!(wire_with_answers(&[RecordType::A, RecordType::RRSIG]).carries_dnssec_proof());
+        assert!(!wire_with_answers(&[RecordType::A]).carries_dnssec_proof());
+    }
+
+    #[test]
+    fn carries_dnssec_proof_treats_malformed_input_as_signed() {
+        // Callers use a false answer to skip stripping, so the safe default is true.
+        let bytes = wire_with_answers(&[RecordType::A]);
+        let truncated = RawDnsWire::from(bytes.as_ref()[..bytes.as_ref().len() - 2].to_vec());
+        assert!(truncated.carries_dnssec_proof());
+    }
+
+    #[test]
+    fn strip_dnssec_records_leaves_unsigned_wire_untouched() {
+        let mut w = wire_with_answers(&[RecordType::A]);
+        let before = w.as_ref().to_vec();
+        w.strip_dnssec_records(RecordType::A);
+        assert_eq!(w.as_ref(), before.as_slice());
+    }
+
+    #[test]
+    fn strip_dnssec_records_removes_rrsig_from_wire() {
+        let mut w = wire_with_answers(&[RecordType::A, RecordType::RRSIG]);
+        w.strip_dnssec_records(RecordType::A);
+        let msg = DnsMessage::from_bytes(w.as_ref()).unwrap();
+        assert_eq!(msg.answers.len(), 1);
+        assert_eq!(msg.answers[0].record_type, RecordType::A);
+    }
 
     fn make_soa_rdata(serial: u32, refresh: u32, retry: u32, expire: u32, minimum: u32) -> Vec<u8> {
         let mut rdata = vec![0x00u8, 0x00]; // root labels for MNAME and RNAME

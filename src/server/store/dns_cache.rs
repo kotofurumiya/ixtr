@@ -46,6 +46,8 @@ enum CacheEntry {
     /// Successful positive response stored verbatim as raw wire bytes.
     Positive {
         wire: Arc<RawDnsWire>,
+        /// `wire` without DNSSEC proof records; see [`LookupResult::RawWire::without_proof`].
+        without_proof: Option<Arc<RawDnsWire>>,
         state: ValidationState,
         /// Absolute expiry as milliseconds since Unix epoch. `None` pins the entry permanently.
         expires_at: Option<u64>,
@@ -94,11 +96,13 @@ impl CacheEntry {
         match self {
             Self::Positive {
                 wire,
+                without_proof,
                 state,
                 expires_at,
                 stored_at,
             } => LookupResult::RawWire {
                 wire: Arc::clone(wire),
+                without_proof: without_proof.clone(),
                 state: *state,
                 elapsed_secs: Self::elapsed_secs(*expires_at, *stored_at, now_millis),
             },
@@ -135,6 +139,10 @@ pub enum LookupResult {
     /// than always showing the original TTL (RFC 1035 §3.2.1).
     RawWire {
         wire: Arc<RawDnsWire>,
+        /// The same answer with DNSSEC proof records removed, for requesters that did
+        /// not set DO (RFC 4035 §3.2.1). Present only when `wire` carries such records
+        /// and they could be removed, so a hit can skip decoding and re-encoding.
+        without_proof: Option<Arc<RawDnsWire>>,
         state: ValidationState,
         elapsed_secs: u32,
     },
@@ -423,8 +431,21 @@ impl<C: Clock> DnsCacheMemory<C> {
     ) {
         let name_key = Self::make_name_key(qname);
         let qt = qtype.to_u16();
+        // Most clients do not set DO, so prepare their view of a signed answer once
+        // here instead of on every hit. A message that still carries proof after
+        // stripping could not be decoded; leave it to the serving path.
+        let without_proof = wire
+            .carries_dnssec_proof()
+            .then(|| {
+                let mut w = RawDnsWire::clone(&wire);
+                w.strip_dnssec_records(qtype);
+                w
+            })
+            .filter(|w| !w.carries_dnssec_proof())
+            .map(Arc::new);
         let entry = CacheEntry::Positive {
             wire,
+            without_proof,
             state,
             expires_at: self.expiry_for(ttl_secs),
             stored_at: self.clock.now_unix_millis(),
@@ -687,6 +708,65 @@ mod tests {
         assert!(matches!(
             cache.lookup("example.com", RecordType::A),
             LookupResult::Miss
+        ));
+    }
+
+    fn answer_with(types: &[RecordType]) -> Arc<RawDnsWire> {
+        use crate::dns::dns_message::{DnsResourceRecord, Domain, RecordClass};
+        let mut msg = DnsMessage::from_bytes(make_wire(1).as_ref().as_ref()).unwrap();
+        for &t in types {
+            msg.answers.push(DnsResourceRecord::new(
+                Domain::new("example.com"),
+                t,
+                RecordClass::IN,
+                300,
+                vec![0; 4],
+            ));
+        }
+        msg.header.answer_count = msg.answers.len() as u16;
+        Arc::new(RawDnsWire::from(msg))
+    }
+
+    #[test]
+    fn signed_positive_entry_keeps_a_proof_free_copy() {
+        let cache = make_cache(100);
+        cache.store_positive(
+            "example.com",
+            RecordType::A,
+            answer_with(&[RecordType::A, RecordType::RRSIG]),
+            Some(300),
+        );
+
+        let LookupResult::RawWire {
+            wire,
+            without_proof: Some(stripped),
+            ..
+        } = cache.lookup("example.com", RecordType::A)
+        else {
+            panic!("expected a proof-free copy");
+        };
+        assert!(wire.carries_dnssec_proof());
+        assert!(!stripped.carries_dnssec_proof());
+        let stripped = DnsMessage::from_bytes(stripped.as_ref().as_ref()).unwrap();
+        assert_eq!(stripped.answers.len(), 1);
+    }
+
+    #[test]
+    fn unsigned_positive_entry_has_no_proof_free_copy() {
+        let cache = make_cache(100);
+        cache.store_positive(
+            "example.com",
+            RecordType::A,
+            answer_with(&[RecordType::A]),
+            Some(300),
+        );
+
+        assert!(matches!(
+            cache.lookup("example.com", RecordType::A),
+            LookupResult::RawWire {
+                without_proof: None,
+                ..
+            }
         ));
     }
 

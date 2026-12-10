@@ -21,13 +21,9 @@ use ixtr::server::store::DnsStoreMemory;
 /// An upstream AD=1 alone must not produce AD=1 in ixtr's response.
 ///
 /// RFC 4035 §4.9 reserves AD=1 for a server that performed its own signature
-/// verification, so an upstream's bare assertion must not be enough. The first
-/// query only forwards the raw upstream bytes (this
-/// server's validation runs asynchronously as part of the cache write, per
-/// [`crate::server::query_processor::QueryProcessor::validate_and_cache`]), so
-/// the assertion is made against the second, cache-hit response, which is the
-/// first one shaped by this server's own (Indeterminate, since
-/// [`NoopDnssecValidator`] never validates) result.
+/// verification, so an upstream's bare assertion must not be enough. Both the
+/// forwarded answer and the later cache hit carry this server's own verdict,
+/// which is Indeterminate because [`NoopDnssecValidator`] never validates.
 #[tokio::test]
 async fn dnssec_ad_bit_not_propagated_from_upstream_without_own_validation() {
     let store = Arc::new(DnsStoreMemory::new());
@@ -42,14 +38,15 @@ async fn dnssec_ad_bit_not_propagated_from_upstream_without_own_validation() {
     .await;
 
     let query = DnsMessage::query(100, "ad-upstream.test", RecordType::A).to_bytes();
-    helpers::udp_query(srv.udp_addr, &query).await; // seed the cache
-
-    let raw = helpers::udp_query(srv.udp_addr, &query).await; // cache hit
-    assert_eq!(
-        raw[3] & 0x20,
-        0,
-        "AD must not be fabricated from an upstream assertion alone (RFC 4035 §4.9)"
-    );
+    for _ in 0..2 {
+        // The first query is forwarded, the second is served from the cache.
+        let raw = helpers::udp_query(srv.udp_addr, &query).await;
+        assert_eq!(
+            raw[3] & 0x20,
+            0,
+            "AD must not be fabricated from an upstream assertion alone (RFC 4035 §4.9)"
+        );
+    }
 }
 
 /// AD=1 is set only when this server's own validator reports Secure.

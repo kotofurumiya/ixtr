@@ -31,6 +31,10 @@ harness = false
 name = "bench_throughput"
 harness = false
 
+[[bench]]
+name = "bench_dnssec_serving"
+harness = false
+
 [dev-dependencies]
 criterion = { version = "0.8", features = ["async_tokio"] }
 # test-util enables tokio::time::pause/advance and #[tokio::test(start_paused = true)]
