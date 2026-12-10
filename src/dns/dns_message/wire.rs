@@ -411,11 +411,17 @@ impl RawDnsWire {
     }
 
     /// Returns the QTYPE and QCLASS bytes that follow the first question's name.
+    fn first_question_fixed_fields(raw: &[u8]) -> Option<&[u8]> {
+        let end = Self::first_question_end(raw)?;
+        Some(&raw[end - 4..end])
+    }
+
+    /// Returns the offset just past the first question (its QCLASS).
     ///
     /// Skips over the qname labels via a direct byte scan instead of
     /// `parse_domain_from_message`, avoiding the intermediate `String`.
     /// Returns `None` for malformed input or compression pointers.
-    fn first_question_fixed_fields(raw: &[u8]) -> Option<&[u8]> {
+    fn first_question_end(raw: &[u8]) -> Option<usize> {
         if raw.len() < HEADER_LEN {
             return None;
         }
@@ -438,7 +444,30 @@ impl RawDnsWire {
             }
             pos += label_len;
         }
-        raw.get(pos..pos + 4)
+        let end = pos + 4;
+        (end <= raw.len()).then_some(end)
+    }
+
+    /// Builds an empty truncated reply to `query`: its TXID, OPCODE, RD and
+    /// first question, with QR and TC set, NOERROR, and no records.
+    ///
+    /// TC tells the client to retry over TCP (RFC 1035 §4.2.1, RFC 7766 §5).
+    /// The reply holds only the header and the question, so it is never larger
+    /// than the query. Returns `None` unless `query` is a query (QR clear)
+    /// whose first question can be read.
+    pub fn build_truncated_reply(query: &[u8]) -> Option<Self> {
+        let end = Self::first_question_end(query)?;
+        if query[2] & 0x80 != 0 {
+            return None;
+        }
+        let mut reply = query[..end].to_vec();
+        // QR and TC set; OPCODE and RD kept; AA cleared.
+        reply[2] = 0x80 | (query[2] & 0x79) | 0x02;
+        // RA, Z, AD, CD and RCODE all clear.
+        reply[3] = 0;
+        // One question, no records.
+        reply[4..HEADER_LEN].copy_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+        Some(Self::from_bytes(reply))
     }
 
     /// Extracts the response code (RCODE) from raw DNS wire bytes.
@@ -874,6 +903,50 @@ mod tests {
         truncated[5] = 0;
         truncated[2] |= 0x02;
         assert!(verify(truncated).is_ok());
+    }
+
+    #[test]
+    fn truncated_reply_echoes_the_question_and_sets_tc() {
+        let mut query = DnsMessage::query(0x4242, "slip.example", RecordType::A).to_bytes();
+        query[2] |= 0x01; // RD
+        let reply = RawDnsWire::build_truncated_reply(&query)
+            .unwrap()
+            .into_bytes();
+
+        let msg = DnsMessage::from_bytes(&reply).unwrap();
+        assert_eq!(msg.header.id, 0x4242);
+        assert!(msg.header.query_response);
+        assert!(msg.header.truncation);
+        assert!(msg.header.recursion_desired);
+        assert_eq!(msg.header.response_code, ResponseCode::NoError);
+        assert_eq!(msg.questions.len(), 1);
+        assert_eq!(msg.questions[0].name.to_string(), "slip.example");
+        assert!(msg.answers.is_empty() && msg.authority.is_empty() && msg.additional.is_empty());
+        assert!(reply.len() <= query.len());
+    }
+
+    #[test]
+    fn truncated_reply_drops_extra_sections_of_the_query() {
+        let mut query = DnsMessage::query(1, "slip.example", RecordType::A).to_bytes();
+        let question_end = query.len();
+        // A trailing OPT record, as an EDNS query carries.
+        query[11] = 1;
+        query.extend_from_slice(&[0, 0, 41, 0x10, 0, 0, 0, 0, 0, 0, 0]);
+        let reply = RawDnsWire::build_truncated_reply(&query)
+            .unwrap()
+            .into_bytes();
+        assert_eq!(reply.len(), question_end);
+        assert_eq!(&reply[10..12], &[0, 0]);
+    }
+
+    #[test]
+    fn truncated_reply_refuses_responses_and_unreadable_questions() {
+        let query = DnsMessage::query(1, "slip.example", RecordType::A).to_bytes();
+        let mut response = query.clone();
+        response[2] |= 0x80;
+        assert!(RawDnsWire::build_truncated_reply(&response).is_none());
+        assert!(RawDnsWire::build_truncated_reply(&query[..query.len() - 1]).is_none());
+        assert!(RawDnsWire::build_truncated_reply(&query[..12]).is_none());
     }
 
     fn wire_with_answers(types: &[RecordType]) -> RawDnsWire {

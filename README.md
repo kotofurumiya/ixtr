@@ -178,7 +178,8 @@ Compose.
 | `IXTR_DNS_BIND_PORT` | `53` | Port the DNS server listens on |
 | `IXTR_DNS_MAX_THREADS` | `4` | Worker threads for UDP and TCP DNS listeners combined |
 | `IXTR_DNS_ENABLE_ANY_QUERY` | `false` | Enable QTYPE=ANY queries (disabled per RFC 8482) |
-| `IXTR_DNS_RATE_LIMIT_IP_RPS` | `100` | Max queries per second per source IP; `0` disables rate limiting |
+| `IXTR_DNS_RATE_LIMIT_IP_RPS` | `100` | Max queries per second per source (an IPv4 address or an IPv6 /64), counted for every UDP datagram and every TCP message; `0` disables rate limiting |
+| `IXTR_DNS_RATE_LIMIT_SLIP` | `2` | Every Nth over-limit UDP query gets an empty truncated reply so the client retries over TCP; the rest are dropped. `0` drops them all. Over-limit TCP connections are closed |
 | `IXTR_RESOLVER_MODE` | `off` | Resolution strategy: `off` (disabled), `forwarding` (delegate to upstream), or `iterative` (walk NS from root hints) |
 | `IXTR_RESOLVER_CACHE_ENABLE` | `true` | Cache resolver responses (positive and negative); applies to all resolver modes |
 | `IXTR_RESOLVER_CACHE_POSITIVE_TTL_SEC` | *(none)* | Override how long positive responses are retained in the resolver cache (seconds); unset uses the minimum TTL from the answer records, capped at 86400 (a TTL with the top bit set counts as 0, RFC 2181 §8). Does not affect TTL values returned to clients |

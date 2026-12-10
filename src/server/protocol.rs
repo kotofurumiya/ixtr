@@ -63,4 +63,4 @@ impl RequestContext {
 }
 
 pub use handler::{HandleOutcome, QueryHandler};
-pub use rate_limiter::RateLimiter;
+pub use rate_limiter::{RateLimiter, RateVerdict};

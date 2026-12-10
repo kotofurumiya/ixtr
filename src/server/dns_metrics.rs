@@ -9,7 +9,7 @@
 //! sites.
 
 use crate::dns::dns_message::{RecordType, ResponseCode};
-use crate::server::protocol::Transport;
+use crate::server::protocol::{RateVerdict, Transport};
 use crate::utils::metrics::{
     HistogramDescriptor, MetricAttributes, MetricDescriptor, MetricsHandle,
 };
@@ -164,13 +164,34 @@ pub static DNS_QUERY_DROPPED: MetricDescriptor = MetricDescriptor {
 
 pub enum DroppedReason {
     ParseError,
+    /// The source exceeded its query rate.
     RateLimited,
+    /// The source exceeded its query rate and was sent an empty truncated
+    /// reply telling it to retry over TCP, in place of an answer.
+    RateLimitedTruncated,
+    /// The rate limiter's source table was full, so a new source was refused.
+    RateLimiterFull,
+}
+
+impl DroppedReason {
+    /// The reason a query refused by the rate limiter is counted under, or
+    /// `None` when the verdict lets the query through.
+    pub fn for_rate_verdict(verdict: RateVerdict) -> Option<Self> {
+        match verdict {
+            RateVerdict::Allow => None,
+            RateVerdict::OverLimit => Some(Self::RateLimited),
+            RateVerdict::Slip => Some(Self::RateLimitedTruncated),
+            RateVerdict::TableFull => Some(Self::RateLimiterFull),
+        }
+    }
 }
 
 pub fn dns_query_dropped_attrs(reason: DroppedReason) -> MetricAttributes {
     match reason {
         DroppedReason::ParseError => &[("reason", "parse_error")],
         DroppedReason::RateLimited => &[("reason", "rate_limited")],
+        DroppedReason::RateLimitedTruncated => &[("reason", "rate_limited_truncated")],
+        DroppedReason::RateLimiterFull => &[("reason", "rate_limiter_full")],
     }
 }
 

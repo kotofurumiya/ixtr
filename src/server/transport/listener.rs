@@ -71,9 +71,10 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
+use crate::dns::dns_message::wire::RawDnsWire;
 use crate::server::context::AppContext;
 use crate::server::dns_metrics::{DNS_QUERY_DROPPED, DroppedReason, dns_query_dropped_attrs};
-use crate::server::protocol::{RateLimiter, RequestContext, Transport};
+use crate::server::protocol::{RateLimiter, RateVerdict, RequestContext, Transport};
 use crate::server::query_processor::{AnyQueryProcessor, QueryResult};
 use crate::server::transport::delegate::{
     TcpReadError, TcpReader, TcpWriter, UdpReceiver, UdpSender,
@@ -169,18 +170,29 @@ impl<C: Clock> DnsListener for UdpServer<C> {
                                 .field("peer", datagram.peer.to_string()),
                         );
                     }
-                    // Drop datagrams from IPs that exceed the per-second query limit.
-                    if rate_limiter.is_limited(datagram.peer.ip()) {
+                    let peer = datagram.peer;
+                    // Sources over their per-second query limit are dropped,
+                    // except that a slipped query gets an empty truncated
+                    // reply so a client whose address is spoofed can retry
+                    // over TCP.
+                    let verdict = rate_limiter.check(peer.ip());
+                    if let Some(reason) = DroppedReason::for_rate_verdict(verdict) {
                         if let Some(metrics) = &ctx.metrics {
                             metrics.increment_counter(
                                 &DNS_QUERY_DROPPED,
-                                dns_query_dropped_attrs(DroppedReason::RateLimited),
+                                dns_query_dropped_attrs(reason),
                                 1,
                             );
                         }
+                        if verdict == RateVerdict::Slip
+                            && let Some(reply) = RawDnsWire::build_truncated_reply(&datagram.data)
+                        {
+                            let idx = send_idx % n_senders;
+                            send_idx = send_idx.wrapping_add(1);
+                            let _ = send_txs[idx].send((reply.into_bytes(), peer));
+                        }
                         continue;
                     }
-                    let peer = datagram.peer;
 
                     // Fastpath: positive cache hit with ≤ 512 bytes and no EDNS.
                     // Patches and sends without any async overhead.
@@ -243,22 +255,8 @@ impl<C: Clock> TcpServer<C> {
         tcp_max_message_bytes: usize,
         ctx: Arc<AppContext>,
     ) {
-        // Close connections from IPs that exceed the per-second query limit.
-        if let Some(addr) = conn.peer_addr()
-            && rate_limiter.is_limited(addr.ip())
-        {
-            if let Some(metrics) = &ctx.metrics {
-                metrics.increment_counter(
-                    &DNS_QUERY_DROPPED,
-                    dns_query_dropped_attrs(DroppedReason::RateLimited),
-                    1,
-                );
-            }
-            return;
-        }
-
-        let peer = conn
-            .peer_addr()
+        let peer_addr = conn.peer_addr();
+        let peer = peer_addr
             .map(|a| a.to_string())
             .unwrap_or_else(|| "unknown".to_string());
 
@@ -303,6 +301,26 @@ impl<C: Clock> TcpServer<C> {
                         break;
                     }
                 };
+
+            // Every message counts against the source's query limit, so
+            // pipelining many queries over one connection is limited like
+            // sending them as separate datagrams. Over the limit, the
+            // connection is closed: a truncated reply means nothing on TCP.
+            let verdict = match peer_addr.map(|addr| rate_limiter.check(addr.ip())) {
+                Some(RateVerdict::Slip) => RateVerdict::OverLimit,
+                Some(verdict) => verdict,
+                None => RateVerdict::Allow,
+            };
+            if let Some(reason) = DroppedReason::for_rate_verdict(verdict) {
+                if let Some(metrics) = &ctx.metrics {
+                    metrics.increment_counter(
+                        &DNS_QUERY_DROPPED,
+                        dns_query_dropped_attrs(reason),
+                        1,
+                    );
+                }
+                break;
+            }
 
             let req_ctx = RequestContext::from_peer(peer.clone());
             match processor

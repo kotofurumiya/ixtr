@@ -104,8 +104,12 @@ pub struct UdpConfig {
     pub read_timeout_ms: u64,
     /// Number of dedicated `send_to` worker tasks.
     pub send_workers: usize,
-    /// Maximum queries per second accepted from a single source IP (0 = disabled).
+    /// Maximum queries per second accepted from a single source, an IPv4
+    /// address or an IPv6 /64 (0 = disabled).
     pub rate_limit_per_sec: u32,
+    /// Every Nth over-limit UDP query is answered with an empty truncated
+    /// reply so the client can retry over TCP (0 = drop every over-limit query).
+    pub rate_limit_slip: u32,
 }
 
 impl Default for UdpConfig {
@@ -119,6 +123,7 @@ impl Default for UdpConfig {
             read_timeout_ms: 500,
             send_workers: (worker_threads / 2).max(1),
             rate_limit_per_sec: 100,
+            rate_limit_slip: 2,
         }
     }
 }
@@ -174,6 +179,12 @@ impl UdpConfig {
             rate_limit_per_sec: parse_env(
                 "IXTR_DNS_RATE_LIMIT_IP_RPS",
                 defaults.rate_limit_per_sec,
+                false,
+                on_warn,
+            ),
+            rate_limit_slip: parse_env(
+                "IXTR_DNS_RATE_LIMIT_SLIP",
+                defaults.rate_limit_slip,
                 false,
                 on_warn,
             ),
@@ -880,6 +891,17 @@ mod tests {
                 50
             );
         });
+
+        // IXTR_DNS_RATE_LIMIT_SLIP: default 2, zero is valid (always drop)
+        assert_eq!(IxtrServerConfig::default().udp.rate_limit_slip, 2);
+        for (input, expected) in [("0", 0), ("5", 5)] {
+            with_var("IXTR_DNS_RATE_LIMIT_SLIP", input, || {
+                assert_eq!(
+                    IxtrServerConfig::from_env(|_| {}).udp.rate_limit_slip,
+                    expected
+                );
+            });
+        }
 
         // IXTR_DNS_ENABLE_ANY_QUERY - true enables, anything else stays false
         with_var("IXTR_DNS_ENABLE_ANY_QUERY", "true", || {

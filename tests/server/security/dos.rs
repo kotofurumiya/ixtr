@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use ixtr::config::server_config::{IxtrServerConfig, TcpConfig, UdpConfig};
@@ -26,20 +26,14 @@ use ixtr::utils::time::FakeClock;
 
 use super::helpers;
 
-/// With a limit of 5 RPS and a frozen clock, exactly 5 queries pass in the first
-/// window and all subsequent queries in the same window are dropped.
-///
-/// The clock is held constant so the window never advances during the burst,
-/// making the assertion exact and free of timing dependencies.
-#[tokio::test]
-async fn rate_limiter_drops_excess() {
-    let clock = Arc::new(FakeClock::new(1_000));
-    let rate_limiter = RateLimiter::with_clock(5, Arc::clone(&clock));
-
+/// Spawns a server that answers `rl.test` A from its store and limits each
+/// source with `rate_limiter`.
+async fn spawn_rate_limited(
+    rate_limiter: RateLimiter<FakeClock>,
+) -> (std::net::SocketAddr, std::net::SocketAddr) {
     let config = IxtrServerConfig {
         udp: UdpConfig {
             bind_port: 0,
-            rate_limit_per_sec: 5,
             ..UdpConfig::default()
         },
         tcp: TcpConfig {
@@ -62,12 +56,23 @@ async fn rate_limiter_drops_excess() {
         .with_logger(Arc::new(NoopLogger))
         .with_rate_limiter(rate_limiter);
     let server = IxtrServer::new_with_opts(opts);
-    let (udp_addr, _) = test_support::spawn_dispatch_loops(
+    test_support::spawn_dispatch_loops(
         server,
         config.udp.concurrent_max,
         config.tcp.max_connections,
     )
-    .await;
+    .await
+}
+
+/// With a limit of 5 RPS and a frozen clock, exactly 5 queries pass in the first
+/// window and all subsequent queries in the same window are dropped.
+///
+/// The clock is held constant so the window never advances during the burst,
+/// making the assertion exact and free of timing dependencies.
+#[tokio::test]
+async fn rate_limiter_drops_excess() {
+    let clock = Arc::new(FakeClock::new(1_000));
+    let (udp_addr, _) = spawn_rate_limited(RateLimiter::with_clock(5, Arc::clone(&clock))).await;
 
     // Clock frozen at T=1s: all 8 queries land in the same window; exactly 5 pass.
     let mut received = 0usize;
@@ -100,6 +105,87 @@ async fn rate_limiter_drops_excess() {
     assert_eq!(
         second, 3,
         "all 3 queries must pass after window reset; got {second}"
+    );
+}
+
+/// With slip 2, every second over-limit UDP query is answered with an empty
+/// truncated reply instead of being dropped, so a client can retry over TCP.
+/// The reply is never larger than the query.
+#[tokio::test]
+async fn rate_limiter_slips_every_nth_over_limit_query() {
+    let clock = Arc::new(FakeClock::new(1_000));
+    let (udp_addr, _) =
+        spawn_rate_limited(RateLimiter::with_clock(2, Arc::clone(&clock)).with_slip(2)).await;
+
+    let mut outcomes = Vec::new();
+    for i in 0..6u16 {
+        let query = DnsMessage::query(i + 300, "rl.test", RecordType::A).to_bytes();
+        let outcome = match helpers::udp_query_timeout(udp_addr, &query, 100).await {
+            None => "dropped",
+            Some(reply) => {
+                let msg = DnsMessage::from_bytes(&reply).unwrap();
+                assert_eq!(msg.header.id, i + 300);
+                if msg.header.truncation {
+                    assert!(msg.answers.is_empty());
+                    assert!(reply.len() <= query.len(), "no amplification");
+                    "truncated"
+                } else {
+                    assert_eq!(msg.answers.len(), 1);
+                    "answered"
+                }
+            }
+        };
+        outcomes.push(outcome);
+    }
+
+    assert_eq!(
+        outcomes,
+        [
+            "answered",
+            "answered",
+            "dropped",
+            "truncated",
+            "dropped",
+            "truncated"
+        ]
+    );
+}
+
+/// Every message on a TCP connection counts against the source's limit, so
+/// pipelining over one connection cannot exceed it. Over the limit, the
+/// server closes the connection.
+#[tokio::test]
+async fn rate_limiter_counts_each_tcp_message() {
+    let clock = Arc::new(FakeClock::new(1_000));
+    let (_, tcp_addr) = spawn_rate_limited(RateLimiter::with_clock(3, Arc::clone(&clock))).await;
+
+    let mut stream = TcpStream::connect(tcp_addr).await.unwrap();
+    for i in 0..5u16 {
+        let query = DnsMessage::query(i + 400, "rl.test", RecordType::A).to_bytes();
+        stream
+            .write_all(&(query.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        stream.write_all(&query).await.unwrap();
+    }
+
+    let mut answered = 0;
+    loop {
+        let mut len = [0u8; 2];
+        let read = tokio::time::timeout(Duration::from_secs(1), stream.read_exact(&mut len))
+            .await
+            .expect("the server must answer or close the connection");
+        if read.is_err() {
+            break;
+        }
+        let mut reply = vec![0u8; u16::from_be_bytes(len) as usize];
+        stream.read_exact(&mut reply).await.unwrap();
+        answered += 1;
+    }
+
+    assert_eq!(
+        answered, 3,
+        "only the first 3 pipelined queries are answered"
     );
 }
 
