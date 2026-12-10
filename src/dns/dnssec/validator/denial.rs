@@ -362,10 +362,14 @@ impl<'a> Nsec3Chain<'a> {
 /// The highest NSEC3 iteration count this validator hashes with. Each
 /// iteration is one more SHA-1 per name checked; above this, the zone is
 /// treated as unsigned (RFC 9276 §3.2). BIND and Unbound use the same limit.
+///
+/// The sender chooses the iteration count, so without this cap a single
+/// closest encloser proof can cost unbounded CPU (CVE-2023-50868).
 const MAX_NSEC3_ITERATIONS: u16 = 150;
 
 /// The most NSEC3 parameter sets one proof may use. Every extra set means
-/// hashing each name again.
+/// hashing each name again, which bounds the same cost as
+/// `MAX_NSEC3_ITERATIONS` (CVE-2023-50868).
 const MAX_NSEC3_CHAINS: usize = 2;
 
 /// Whether a name with these types hands everything below it elsewhere: a
