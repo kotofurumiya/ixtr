@@ -39,11 +39,68 @@ pub fn prove_nodata_nsec(
     !bitmap_has_type(type_bitmap, qtype)
 }
 
+/// The fields of NSEC rdata (RFC 4034 §4.1) that denial proofs read.
+pub struct NsecRdata<'a> {
+    /// Next owner name in the zone's canonical order, uncompressed wire format.
+    pub next_name: &'a [u8],
+    /// Types present at the NSEC owner (RFC 4034 §4.1.2).
+    pub type_bitmap: &'a [u8],
+}
+
+impl<'a> NsecRdata<'a> {
+    /// Parses NSEC rdata; returns `None` when the next name is malformed.
+    pub fn from_bytes(rdata: &'a [u8]) -> Option<Self> {
+        let name_len = uncompressed_name_len(rdata)?;
+        Some(Self {
+            next_name: &rdata[..name_len],
+            type_bitmap: &rdata[name_len..],
+        })
+    }
+}
+
+/// Returns the byte length of the uncompressed wire name at the start of `wire`.
+///
+/// NSEC rdata may not use compression (RFC 4034 §4.1.1), so a pointer is malformed.
+fn uncompressed_name_len(wire: &[u8]) -> Option<usize> {
+    let mut pos = 0;
+    loop {
+        let len = *wire.get(pos)? as usize;
+        if len == 0 {
+            return Some(pos + 1);
+        }
+        if len > 63 {
+            return None;
+        }
+        pos += 1 + len;
+    }
+}
+
+/// Iterates `name` and then each of its ancestors up to and including the root.
+///
+/// Every item is a suffix of `name`, so no allocation happens. `name` must be a
+/// well-formed uncompressed wire name.
+pub(super) fn self_and_ancestors(name: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut next = Some(0usize);
+    std::iter::from_fn(move || {
+        let pos = next?;
+        let len = *name.get(pos)? as usize;
+        next = (len != 0).then_some(pos + 1 + len);
+        Some(&name[pos..])
+    })
+}
+
+/// Returns whether `name` sits strictly below `ancestor` in the DNS tree.
+pub(super) fn is_strict_subdomain(name: &[u8], ancestor: &[u8]) -> bool {
+    self_and_ancestors(name)
+        .skip(1)
+        .any(|suffix| names_equal(suffix, ancestor))
+}
+
 /// Returns `true` when `qname` falls strictly between `owner` and `next` in canonical DNS order.
 ///
 /// Handles the zone apex wrap-around case: when `next` sorts before `owner` (last interval
 /// in the zone), the covered range is `(owner, end-of-zone] ∪ [start-of-zone, next)`.
-fn covers_name(owner: &[u8], next: &[u8], qname: &[u8]) -> bool {
+pub(super) fn covers_name(owner: &[u8], next: &[u8], qname: &[u8]) -> bool {
     let normal = canonical_compare(owner, next).is_lt();
     if normal {
         // Normal interval: owner < next.
@@ -110,7 +167,7 @@ fn collect_labels(name: &[u8]) -> Vec<&[u8]> {
 }
 
 /// Case-insensitive equality for wire-format domain names.
-fn names_equal(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn names_equal(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b.iter())
@@ -149,6 +206,36 @@ pub fn bitmap_has_type(bitmap: &[u8], rtype: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nsec_rdata_splits_next_name_from_bitmap() {
+        let rdata = b"\x01b\x07example\x00\x00\x01\x40";
+        let nsec = NsecRdata::from_bytes(rdata).unwrap();
+        assert_eq!(nsec.next_name, b"\x01b\x07example\x00");
+        assert_eq!(nsec.type_bitmap, b"\x00\x01\x40");
+    }
+
+    #[test]
+    fn nsec_rdata_rejects_compression_pointer() {
+        assert!(NsecRdata::from_bytes(b"\xc0\x0c\x00").is_none());
+    }
+
+    #[test]
+    fn self_and_ancestors_walks_to_root() {
+        let names: Vec<&[u8]> = self_and_ancestors(b"\x01a\x07example\x00").collect();
+        assert_eq!(
+            names,
+            vec![&b"\x01a\x07example\x00"[..], b"\x07example\x00", b"\x00"]
+        );
+    }
+
+    #[test]
+    fn strict_subdomain_excludes_self_and_siblings() {
+        let zone = b"\x07example\x00";
+        assert!(is_strict_subdomain(b"\x01a\x07EXAMPLE\x00", zone));
+        assert!(!is_strict_subdomain(zone, zone));
+        assert!(!is_strict_subdomain(b"\x08xexample\x00", zone));
+    }
 
     #[test]
     fn canonical_compare_root_is_smallest() {

@@ -79,6 +79,82 @@ pub fn prove_nodata_nsec3(
     qhash.as_slice() == nsec3_hashed_owner && !bitmap_has_type(type_bitmap, qtype)
 }
 
+/// The fields of NSEC3 rdata (RFC 5155 §3.2).
+pub struct Nsec3Rdata<'a> {
+    pub hash_algorithm: u8,
+    pub flags: u8,
+    pub iterations: u16,
+    pub salt: &'a [u8],
+    /// Hash of the next owner name in hash order, already binary (not base32hex).
+    pub next_hashed_owner: &'a [u8],
+    pub type_bitmap: &'a [u8],
+}
+
+impl<'a> Nsec3Rdata<'a> {
+    /// Parses NSEC3 rdata; returns `None` when a length field runs past the end.
+    pub fn from_bytes(rdata: &'a [u8]) -> Option<Self> {
+        let (&hash_algorithm, rest) = rdata.split_first()?;
+        let (&flags, rest) = rest.split_first()?;
+        let (iterations, rest) = rest.split_first_chunk::<2>()?;
+        let (&salt_len, rest) = rest.split_first()?;
+        let (salt, rest) = rest.split_at_checked(salt_len as usize)?;
+        let (&hash_len, rest) = rest.split_first()?;
+        let (next_hashed_owner, type_bitmap) = rest.split_at_checked(hash_len as usize)?;
+        Some(Self {
+            hash_algorithm,
+            flags,
+            iterations: u16::from_be_bytes(*iterations),
+            salt,
+            next_hashed_owner,
+            type_bitmap,
+        })
+    }
+
+    /// Whether this record may span insecure delegations that have no NSEC3 of
+    /// their own (RFC 5155 §6).
+    pub fn opt_out(&self) -> bool {
+        self.flags & 0x01 != 0
+    }
+
+    /// Whether this record's owner is the NSEC3 hash of `name_wire`.
+    pub fn matches(&self, hashed_owner: &[u8], name_wire: &[u8]) -> bool {
+        self.hash_of(name_wire).as_deref() == Some(hashed_owner)
+    }
+
+    /// Whether the hash of `name_wire` falls strictly between this record's owner
+    /// hash and its next hash, which proves that `name_wire` does not exist.
+    pub fn covers(&self, hashed_owner: &[u8], name_wire: &[u8]) -> bool {
+        self.hash_of(name_wire)
+            .is_some_and(|hash| hash_covers(&hash, hashed_owner, self.next_hashed_owner))
+    }
+
+    fn hash_of(&self, name_wire: &[u8]) -> Option<Vec<u8>> {
+        nsec3_hash(self.hash_algorithm, self.iterations, self.salt, name_wire)
+    }
+}
+
+/// Decodes the first label of an NSEC3 owner name, the base32hex hash of the name
+/// it stands for (RFC 5155 §3, RFC 4648 §7, unpadded and case-insensitive).
+pub fn decode_hashed_label(label: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(label.len() * 5 / 8);
+    let mut buffer = 0u32;
+    let mut bits = 0;
+    for &c in label {
+        let value = match c.to_ascii_lowercase() {
+            c @ b'0'..=b'9' => c - b'0',
+            c @ b'a'..=b'v' => c - b'a' + 10,
+            _ => return None,
+        };
+        buffer = (buffer << 5) | u32::from(value);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
 /// Returns `true` when `hash` falls in the half-open interval `(owner, next)` in hash order.
 fn hash_covers(hash: &[u8], owner: &[u8], next: &[u8]) -> bool {
     let normal = owner < next;
@@ -93,6 +169,37 @@ fn hash_covers(hash: &[u8], owner: &[u8], next: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nsec3_rdata_parses_fields() {
+        // alg 1, opt-out, 10 iterations, salt AB CD, 2-byte hash, bitmap.
+        let rdata = [1, 1, 0, 10, 2, 0xAB, 0xCD, 2, 0x11, 0x22, 0, 1, 0x40];
+        let r = Nsec3Rdata::from_bytes(&rdata).unwrap();
+        assert_eq!(r.hash_algorithm, 1);
+        assert!(r.opt_out());
+        assert_eq!(r.iterations, 10);
+        assert_eq!(r.salt, &[0xAB, 0xCD]);
+        assert_eq!(r.next_hashed_owner, &[0x11, 0x22]);
+        assert_eq!(r.type_bitmap, &[0, 1, 0x40]);
+    }
+
+    #[test]
+    fn nsec3_rdata_rejects_truncated_salt() {
+        assert!(Nsec3Rdata::from_bytes(&[1, 0, 0, 0, 4, 0xAB]).is_none());
+    }
+
+    #[test]
+    fn decode_hashed_label_matches_rfc5155_example() {
+        // RFC 5155 Appendix A: H(example) = 0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.
+        let hash = decode_hashed_label(b"0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM").unwrap();
+        let expected = nsec3_hash(1, 12, &[0xAA, 0xBB, 0xCC, 0xDD], b"\x07example\x00");
+        assert_eq!(Some(hash), expected);
+    }
+
+    #[test]
+    fn decode_hashed_label_rejects_non_base32hex() {
+        assert!(decode_hashed_label(b"0p9z").is_none());
+    }
 
     #[test]
     fn nsec3_hash_unknown_algorithm_returns_none() {

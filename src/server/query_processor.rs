@@ -16,7 +16,7 @@ use crate::dns::dns_message::{
     self, DnsHeader, DnsMessage, DnsQuestion, DnsResourceRecord, Domain, RecordClass, RecordType,
     ResponseCode, wire::RawDnsWire,
 };
-use crate::dns::dnssec::chain::{DnssecTraverser, extract_signer_zone};
+use crate::dns::dnssec::chain::DnssecTraverser;
 use crate::dns::dnssec::validator::DnssecValidator;
 use crate::dns::dnssec::{DnssecChainData, NoopDnssecValidator, ValidationState};
 use crate::dns::locally_served::is_locally_served;
@@ -30,9 +30,10 @@ use crate::server::dns_metrics::{
     dns_response_count_attrs,
 };
 use crate::server::protocol::{HandleOutcome, QueryHandler, RequestContext, Transport};
-use crate::server::store::{DnsStore, LookupResult, write_upstream_to_cache};
+use crate::server::store::{DnsStore, DnsStoreMemory, LookupResult, write_upstream_to_cache};
 use crate::server::zone_registry::ZoneRegistry;
 use crate::utils::logger::{LogLevel, LogRecord, Logger, log_lazy};
+use crate::utils::time::RealClock;
 
 /// Object-safe query processor for use with dynamic dispatch.
 ///
@@ -82,7 +83,10 @@ pub struct QueryProcessor<S: DnsStore, R: Resolve, V: DnssecValidator = NoopDnss
     pub(crate) ctx: Arc<AppContext>,
     pub(crate) store: Arc<S>,
     pub(crate) handler: Arc<QueryHandler<R>>,
-    pub(crate) traverser: Option<DnssecTraverser<R, S>>,
+    /// Fetches validation chains into a store of its own. Chain responses are
+    /// never validated as answers, so sharing `store` would let clients read
+    /// them as unvalidated cache hits.
+    pub(crate) traverser: Option<DnssecTraverser<R, DnsStoreMemory<RealClock>>>,
     pub(crate) validator: Arc<V>,
     /// Gates caching of freshly resolved *upstream* answers only. It never gates
     /// reading the store or DNSSEC validation: this server's own zone data and any
@@ -274,27 +278,27 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
             return ValidationState::Indeterminate;
         };
 
-        // Fetch DNSKEY/DS chain when a traverser is available and the response is signed.
-        let chain_data = match (&self.traverser, extract_signer_zone(response.as_ref())) {
-            (Some(traverser), Some(zone)) => {
+        // Every answer needs the chain, signed or not: an unsigned answer is only
+        // Insecure if the parent zones prove it, and Bogus if they say it should
+        // have been signed.
+        let qname = q.name.to_string();
+        let chain_data = match &self.traverser {
+            Some(traverser) => {
                 log_lazy(&*self.ctx.logger, LogLevel::Debug, || {
                     LogRecord::new(LogLevel::Debug, "DNSSEC chain fetch")
-                        .field("signer_zone", zone.clone())
+                        .field("qname", qname.clone())
                 });
-                traverser.fetch_chain(&zone).await
+                traverser.fetch_chain(&qname, q.record_type).await
             }
-            _ => DnssecChainData::default(),
+            None => DnssecChainData::default(),
         };
 
         // RFC 4035 §4.9: the AD bit may only be set by a server that performed its
         // own verification. An upstream's AD bit is not evidence of anything here;
         // only this validator's own result determines the state (RFC 5625).
-        let state = self.validator.validate(
-            &q.name.to_string(),
-            q.record_type,
-            response.as_ref(),
-            &chain_data,
-        );
+        let state = self
+            .validator
+            .validate(&qname, q.record_type, response.as_ref(), &chain_data);
         if let Some(metrics) = &self.ctx.metrics {
             metrics.increment_counter(
                 &DNS_DNSSEC_VALIDATION_COUNT,
@@ -653,7 +657,6 @@ mod tests {
     use crate::server::protocol::QueryHandler;
     use crate::server::store::{CacheUpdate, DnsStoreMemory};
     use crate::utils::logger::NoopLogger;
-    use crate::utils::time::RealClock;
     use std::sync::Arc;
 
     use crate::dns::dns_message::{
@@ -1442,7 +1445,7 @@ mod tests {
         let resolver = FakeResolver::instant(upstream);
         let traverser = DnssecTraverser::new(
             Arc::clone(&resolver) as Arc<FakeResolver>,
-            Arc::clone(&store),
+            Arc::new(DnsStoreMemory::new()),
         );
         let handler = Arc::new(
             QueryHandler::new(Some(Arc::clone(&resolver)), Arc::clone(&ctx.logger))
@@ -1642,17 +1645,19 @@ mod tests {
         assert_eq!(reply.answers[0].record_type, RecordType::A);
     }
 
-    /// Builds a `QueryProcessor` wired with a real `DnssecTraverser` so its
-    /// chain-fetch side effects (writing DNSKEY to the store) are observable.
+    /// Builds a `QueryProcessor` wired with a real `DnssecTraverser` whose chain
+    /// store is `chain_store`, so its fetches are observable apart from the
+    /// response cache in `store`.
     fn make_processor_with_traverser(
         store: Arc<DnsStoreMemory<RealClock>>,
+        chain_store: Arc<DnsStoreMemory<RealClock>>,
         resolver: Arc<FakeResolver>,
     ) -> QueryProcessor<DnsStoreMemory<RealClock>, FakeResolver, FakeDnssecValidator> {
         use crate::dns::dnssec::chain::DnssecTraverser;
 
         let logger: Arc<dyn crate::utils::logger::Logger> = Arc::new(NoopLogger);
         let ctx = Arc::new(AppContext::new(logger));
-        let traverser = DnssecTraverser::new(Arc::clone(&resolver), Arc::clone(&store));
+        let traverser = DnssecTraverser::new(Arc::clone(&resolver), chain_store);
         let handler = Arc::new(
             QueryHandler::new(Some(Arc::clone(&resolver)), Arc::clone(&ctx.logger))
                 .with_tcp_keepalive_100ms(5),
@@ -1676,8 +1681,9 @@ mod tests {
         // must still trigger full validation; CD only changes how Bogus is answered.
         let domain = "cd-set.example.com";
         let store = Arc::new(DnsStoreMemory::<RealClock>::new());
+        let chain_store = Arc::new(DnsStoreMemory::<RealClock>::new());
         let resolver = FakeResolver::instant(signed_upstream_response(domain));
-        let p = make_processor_with_traverser(Arc::clone(&store), resolver);
+        let p = make_processor_with_traverser(store, Arc::clone(&chain_store), resolver);
 
         p.process_query(
             &build_query_with_cd(0x0006, domain, true),
@@ -1688,7 +1694,7 @@ mod tests {
 
         assert!(
             matches!(
-                store.lookup(domain, RecordType::DNSKEY),
+                chain_store.lookup(domain, RecordType::DS),
                 LookupResult::RawWire { .. }
             ),
             "fetch_chain must run for a CD=1 query"
@@ -1697,12 +1703,13 @@ mod tests {
 
     #[tokio::test]
     async fn validate_upstream_runs_chain_fetch_when_query_cd_not_set() {
-        // With CD=0 the chain fetch runs and its DNSKEY side effect is observable
-        // in the store.
+        // With CD=0 the chain fetch runs and the DS response it asks for is
+        // observable in the store.
         let domain = "cd-clear.example.com";
         let store = Arc::new(DnsStoreMemory::<RealClock>::new());
+        let chain_store = Arc::new(DnsStoreMemory::<RealClock>::new());
         let resolver = FakeResolver::instant(signed_upstream_response(domain));
-        let p = make_processor_with_traverser(Arc::clone(&store), resolver);
+        let p = make_processor_with_traverser(store, Arc::clone(&chain_store), resolver);
 
         p.process_query(
             &build_query_with_cd(0x0007, domain, false),
@@ -1713,11 +1720,33 @@ mod tests {
 
         assert!(
             matches!(
-                store.lookup(domain, RecordType::DNSKEY),
+                chain_store.lookup(domain, RecordType::DS),
                 LookupResult::RawWire { .. }
             ),
             "fetch_chain must run for a CD=0 query"
         );
+    }
+
+    #[tokio::test]
+    async fn chain_fetch_does_not_populate_response_cache() {
+        // Chain responses are inputs to validation, not validated answers. If they
+        // reached the response cache, a client asking for the DS directly would get
+        // it as an unvalidated hit even when the chain it belongs to was Bogus.
+        let domain = "leak.example.com";
+        let store = Arc::new(DnsStoreMemory::<RealClock>::new());
+        let chain_store = Arc::new(DnsStoreMemory::<RealClock>::new());
+        let resolver = FakeResolver::instant(signed_upstream_response(domain));
+        let p = make_processor_with_traverser(Arc::clone(&store), chain_store, resolver);
+
+        p.process_query(&build_query(0x0008, domain), Transport::Udp, &peer())
+            .await;
+
+        for name in [domain, "example.com", "com"] {
+            assert!(
+                matches!(store.lookup(name, RecordType::DS), LookupResult::Miss),
+                "DS for {name} must not be in the response cache"
+            );
+        }
     }
 
     fn build_svcb_query(id: u16, domain: &str) -> Vec<u8> {

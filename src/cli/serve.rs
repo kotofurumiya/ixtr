@@ -6,19 +6,15 @@ use tokio::sync::watch;
 
 use crate::apiserver::api_server::{ApiServer, ApiServerOpts};
 use crate::config::server_config::{IxtrServerConfig, ResolverMode};
-use crate::dns::dns_message::RecordType;
-use crate::dns::dns_message::wire::RawDnsWire;
-use crate::dns::dnssec::trust_anchor::{
-    ROOT_DNSKEY_SEED_TTL_SECS, root_dnskey_response_wire, root_trust_anchors,
-};
-use crate::dns::dnssec::{DnssecValidator, StandardDnssecValidator, ValidationState};
+use crate::dns::dnssec::trust_anchor::root_trust_anchors;
+use crate::dns::dnssec::{DnssecValidator, StandardDnssecValidator};
 use crate::dns::resolver::{IterativeResolver, Resolver, RootHintStore};
 use crate::server::context::AppContext;
 use crate::server::dns_metrics::{
     self, DNS_CACHE_ENTRIES, DNS_CACHE_INSERT_REJECTED, DNS_RECORD_COUNT, DNS_ZONE_COUNT,
 };
 use crate::server::dns_server::{IxtrServer, IxtrServerOpts};
-use crate::server::store::{CacheUpdate, DnsStore, DnsStoreMemory};
+use crate::server::store::{DnsStore, DnsStoreMemory};
 use crate::server::zone_registry::ZoneRegistry;
 use crate::utils::logger::{AsyncLogger, ComponentLogger, JsonLogger, LogLevel, LogRecord, Logger};
 use crate::utils::metrics::MetricsRegistry;
@@ -161,9 +157,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // NoopDnssecValidator without rebuilding the binary if a trust-anchor rollover
     // or a validation bug starts producing incorrect SERVFAILs.
     let server = if config.dnssec_validate {
-        // Pre-seed the root DNSKEY so the chain walk for the very first client
-        // query doesn't pay a round trip to "." before it can even start.
-        seed_root_dnskey(&mem_store);
         let validator = Arc::new(StandardDnssecValidator::new(root_trust_anchors()));
         finish_server(base_opts.with_validator(validator), iterative_resolver)
     } else {
@@ -232,19 +225,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     http.join().ok();
     Ok(())
-}
-
-/// Seeds `store` with a synthetic root DNSKEY response built from the compiled-in
-/// trust anchors (see [`root_dnskey_response_wire`] for why this is safe to trust
-/// directly). Runs once at startup, before the server accepts any queries.
-fn seed_root_dnskey<S: DnsStore>(store: &Arc<S>) {
-    store.update(CacheUpdate::Positive {
-        qname: ".".to_string(),
-        qtype: RecordType::DNSKEY,
-        wire: Arc::new(RawDnsWire::from_bytes(root_dnskey_response_wire())),
-        ttl_secs: Some(ROOT_DNSKEY_SEED_TTL_SECS),
-        state: ValidationState::Indeterminate,
-    });
 }
 
 /// Applies the pre-loaded iterative resolver, if any, and finishes server construction.
