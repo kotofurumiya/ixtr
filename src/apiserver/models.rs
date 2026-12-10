@@ -1,6 +1,8 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub use crate::server::zone_registry::RecordContent;
+
+use crate::dns::dns_message::MAX_TTL;
 
 /// A DNS Resource Record Set: all records sharing the same (owner name, type).
 ///
@@ -15,12 +17,27 @@ pub struct RRset {
     pub records: Vec<RecordContent>,
 }
 
+/// Deserializes a client-facing TTL, rejecting values above [`MAX_TTL`].
+///
+/// A receiver treats a TTL with the top bit set as zero (RFC 2181 §8), so
+/// accepting one here would publish records that resolvers do not cache at all.
+fn dns_ttl<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let ttl = u32::deserialize(deserializer)?;
+    if ttl > MAX_TTL {
+        return Err(serde::de::Error::custom(format!(
+            "TTL {ttl} exceeds the DNS maximum of {MAX_TTL} (RFC 2181 §8)"
+        )));
+    }
+    Ok(ttl)
+}
+
 /// Request body for `POST /api/v1/zones/{zone}/records/{name}/{type}`.
 ///
 /// `ttl_client_secs` is written into the DNS wire record (what resolvers see).
 /// Zone records have no server-side expiry; they persist until explicitly deleted.
 #[derive(Debug, Deserialize)]
 pub struct UpsertRRset {
+    #[serde(deserialize_with = "dns_ttl")]
     pub ttl_client_secs: u32,
     pub records: Vec<RecordContent>,
 }
@@ -120,6 +137,7 @@ pub enum ProbeKind {
 #[derive(Debug, Deserialize)]
 pub struct RegisterInstanceBody {
     pub ttl_server_secs: u32,
+    #[serde(deserialize_with = "dns_ttl")]
     pub ttl_client_secs: u32,
     pub ip: Option<String>,
     pub health_check_liveness: Option<HealthCheckConfig>,
@@ -160,5 +178,36 @@ pub struct ErrorBody {
 impl ErrorBody {
     pub fn new(msg: impl Into<String>) -> Self {
         Self { error: msg.into() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rrset_ttl_accepts_the_dns_maximum() {
+        let body: UpsertRRset =
+            serde_json::from_str(&format!(r#"{{"ttl_client_secs":{MAX_TTL},"records":[]}}"#))
+                .unwrap();
+        assert_eq!(body.ttl_client_secs, MAX_TTL);
+    }
+
+    #[test]
+    fn rrset_ttl_above_the_dns_maximum_is_rejected() {
+        let json = format!(r#"{{"ttl_client_secs":{},"records":[]}}"#, MAX_TTL + 1);
+        assert!(serde_json::from_str::<UpsertRRset>(&json).is_err());
+    }
+
+    #[test]
+    fn instance_ttl_above_the_dns_maximum_is_rejected() {
+        let json = format!(
+            r#"{{"ttl_server_secs":60,"ttl_client_secs":{}}}"#,
+            MAX_TTL + 1
+        );
+        assert!(serde_json::from_str::<RegisterInstanceBody>(&json).is_err());
+
+        let json = r#"{"ttl_server_secs":60,"ttl_client_secs":30}"#;
+        assert!(serde_json::from_str::<RegisterInstanceBody>(json).is_ok());
     }
 }

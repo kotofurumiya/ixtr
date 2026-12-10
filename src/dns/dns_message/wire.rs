@@ -396,18 +396,34 @@ impl RawDnsWire {
 
     /// Extracts the first question type (QTYPE) from raw DNS wire bytes without allocation.
     ///
+    /// Returns `None` for malformed input or compression pointers.
+    pub fn qtype(raw: &[u8]) -> Option<u16> {
+        let fixed = Self::first_question_fixed_fields(raw)?;
+        Some(u16::from_be_bytes([fixed[0], fixed[1]]))
+    }
+
+    /// Extracts the first question class (QCLASS) from raw DNS wire bytes without allocation.
+    ///
+    /// Returns `None` for malformed input or compression pointers.
+    pub fn qclass(raw: &[u8]) -> Option<u16> {
+        let fixed = Self::first_question_fixed_fields(raw)?;
+        Some(u16::from_be_bytes([fixed[2], fixed[3]]))
+    }
+
+    /// Returns the QTYPE and QCLASS bytes that follow the first question's name.
+    ///
     /// Skips over the qname labels via a direct byte scan instead of
     /// `parse_domain_from_message`, avoiding the intermediate `String`.
     /// Returns `None` for malformed input or compression pointers.
-    pub fn qtype(raw: &[u8]) -> Option<u16> {
-        if raw.len() < 12 {
+    fn first_question_fixed_fields(raw: &[u8]) -> Option<&[u8]> {
+        if raw.len() < HEADER_LEN {
             return None;
         }
         if u16::from_be_bytes([raw[4], raw[5]]) == 0 {
             return None;
         }
         // Skip qname labels without decoding: we only need the end offset.
-        let mut pos = 12usize;
+        let mut pos = HEADER_LEN;
         loop {
             if pos >= raw.len() {
                 return None;
@@ -422,7 +438,7 @@ impl RawDnsWire {
             }
             pos += label_len;
         }
-        Some(u16::from_be_bytes(raw.get(pos..pos + 2)?.try_into().ok()?))
+        raw.get(pos..pos + 4)
     }
 
     /// Extracts the response code (RCODE) from raw DNS wire bytes.

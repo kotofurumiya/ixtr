@@ -3,11 +3,11 @@
 //!
 //! RFC Coverage
 //!
-//! - §8 (Clarifications about the TTL field): the TTL field is an unsigned
-//!   32-bit integer.  Implementations that treat the most significant bit as a
-//!   sign bit are non-compliant; very large TTL values (bit 31 set) must not
-//!   cause the record to be rejected.  A server must not inflate a TTL beyond
-//!   the value originally received from the authoritative source.
+//! - §8 (Clarifications about the TTL field): a TTL is an unsigned value from
+//!   0 to 2^31 - 1, carried in the low 31 bits of the field with the top bit
+//!   clear. A receiver treats a TTL with the top bit set as zero. A server
+//!   must not inflate a TTL beyond the value originally received from the
+//!   authoritative source.
 //! - §5.2 (TTLs of RRs in an RRSet): "the TTLs of all RRs in an RRSet must be
 //!   the same [...] In no case may a server send an RRSet with TTLs not all
 //!   equal." This is an unconditional MUST on the sender (any server,
@@ -32,12 +32,12 @@ use super::super::helpers;
 use std::sync::Arc;
 
 use ixtr::dns::dns_message::{
-    DnsHeader, DnsMessage, DnsQuestion, DnsResourceRecord, Domain, RecordClass, RecordType,
-    ResponseCode, wire::RawDnsWire,
+    DnsHeader, DnsMessage, DnsQuestion, DnsResourceRecord, Domain, MAX_TTL, RecordClass,
+    RecordType, ResponseCode, wire::RawDnsWire,
 };
 use ixtr::dns::dnssec::ValidationState;
 use ixtr::dns::resolver::{FakeResolver, NoopResolver};
-use ixtr::server::store::{CacheUpdate, DnsStore, DnsStoreConfig, DnsStoreMemory};
+use ixtr::server::store::{CacheUpdate, DnsStore, DnsStoreConfig, DnsStoreMemory, LookupResult};
 use ixtr::utils::time::{Clock, FakeClock};
 
 fn insert_a_record_with_ttl(store: &impl DnsStore, domain: &str, ip: [u8; 4], ttl: u32) {
@@ -96,40 +96,61 @@ async fn rfc2181_ttl_not_inflated_beyond_original() {
     );
 }
 
-/// Spec: RFC 2181 §8 -- TTL is an unsigned 32-bit integer, not signed.
+/// Spec: RFC 2181 §8: the largest valid TTL is 2^31 - 1.
 /// Verifies:
-/// - A TTL with bit 31 set (0x8000_0001) is accepted, not rejected.
-/// - The record is returned with NOERROR.
-/// - The TTL is preserved verbatim in the response.
+/// - A record stored with TTL 2^31 - 1 is returned with NOERROR.
+/// - The TTL is served verbatim, not reduced or reinterpreted.
+///
+/// Values above 2^31 - 1 never reach the store: the API rejects them when a
+/// record or instance is registered (`apiserver::models`).
 #[tokio::test]
-async fn rfc2181_large_ttl_value_accepted() {
+async fn rfc2181_max_ttl_served_verbatim() {
     let srv = helpers::spawn_non_recursive().await;
-    // TTL = 0x8000_0001 has bit 31 set; must be treated as a large positive value.
     srv.store.insert_record(
-        "bigttl.test",
+        "maxttl.test",
         RecordType::A,
         vec![5, 6, 7, 8],
-        0x8000_0001,
+        MAX_TTL,
         ValidationState::Indeterminate,
     );
 
-    let query = DnsMessage::query(2, "bigttl.test", RecordType::A).to_bytes();
+    let query = DnsMessage::query(2, "maxttl.test", RecordType::A).to_bytes();
     let raw = helpers::udp_query(srv.udp_addr, &query).await;
     let msg = DnsMessage::from_bytes(&raw).unwrap();
 
-    assert_eq!(
-        msg.header.response_code,
-        ResponseCode::NoError,
-        "large TTL (bit 31 set) must not cause the record to be rejected (RFC 2181 §8)"
-    );
+    assert_eq!(msg.header.response_code, ResponseCode::NoError);
     assert_eq!(
         msg.answers.len(),
         1,
-        "record with large TTL must be returned"
+        "record with the maximum TTL must be returned"
     );
     assert_eq!(
-        msg.answers[0].ttl, 0x8000_0001,
-        "TTL must be preserved verbatim in the response (RFC 2181 §8)"
+        msg.answers[0].ttl, MAX_TTL,
+        "the maximum TTL must be served verbatim (RFC 2181 §8)"
+    );
+}
+
+/// Spec: RFC 2181 §8: a received TTL with the top bit set counts as zero.
+/// Verifies:
+/// - An upstream answer whose TTL has the top bit set is forwarded to the client.
+/// - It is not written to the cache, as a zero TTL would not be.
+#[tokio::test]
+async fn rfc2181_upstream_ttl_with_top_bit_is_not_cached() {
+    let store = Arc::new(DnsStoreMemory::new());
+    let upstream = DnsMessage::a_response(1, "signbit.test", [1, 2, 3, 4], 0x8000_0001).to_bytes();
+    let srv =
+        helpers::spawn_with_resolver(Arc::clone(&store), FakeResolver::instant(upstream)).await;
+
+    let query = DnsMessage::query(1, "signbit.test", RecordType::A).to_bytes();
+    let msg = DnsMessage::from_bytes(&helpers::udp_query(srv.udp_addr, &query).await).unwrap();
+    assert_eq!(msg.header.response_code, ResponseCode::NoError);
+
+    assert!(
+        !matches!(
+            store.lookup("signbit.test", RecordType::A),
+            LookupResult::RawWire { .. }
+        ),
+        "an answer with a top-bit TTL must not be cached (RFC 2181 §8)"
     );
 }
 
