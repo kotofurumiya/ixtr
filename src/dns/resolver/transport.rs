@@ -7,7 +7,7 @@ use std::time::Duration;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::dns::dns_message::wire::RawDnsWire;
 use crate::utils::container::Pool;
@@ -84,54 +84,75 @@ impl DnsTransport {
             return Err(e);
         }
 
-        let mut buf = vec![0u8; INITIAL_BUF_SIZE];
-        let n = match timeout(FORWARD_TIMEOUT, sock.recv(&mut buf)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => {
-                guard.invalidate();
+        let buf = match Self::recv_reply(sock, INITIAL_BUF_SIZE, &fwd_txid).await {
+            Ok(buf) => buf,
+            Err(e) => {
+                if e.kind() != io::ErrorKind::TimedOut {
+                    guard.invalidate();
+                }
                 return Err(e);
-            }
-            Err(_) => {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "upstream timeout"));
             }
         };
 
         // Buffer completely filled: possible OS truncation; resend for full response.
-        if n == INITIAL_BUF_SIZE {
+        let buf = if buf.len() == INITIAL_BUF_SIZE {
             if let Err(e) = sock.send(&fwd_req).await {
                 guard.invalidate();
                 return Err(e);
             }
-            let mut large_buf = vec![0u8; MAX_BUF_SIZE];
-            let n2 = match timeout(FORWARD_TIMEOUT, sock.recv(&mut large_buf)).await {
-                Ok(Ok(n)) => n,
-                Ok(Err(e)) => {
-                    guard.invalidate();
+            match Self::recv_reply(sock, MAX_BUF_SIZE, &fwd_txid).await {
+                Ok(buf) => buf,
+                Err(e) => {
+                    if e.kind() != io::ErrorKind::TimedOut {
+                        guard.invalidate();
+                    }
                     return Err(e);
                 }
-                Err(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "upstream timeout on retry",
-                    ));
-                }
-            };
-            large_buf.truncate(n2);
-            let mut wire = RawDnsWire::from(large_buf);
-            wire.verify_and_restore_transaction_id(&fwd_txid, &orig_txid)?;
-            return Ok(wire.into_bytes());
-        }
-
-        buf.truncate(n);
+            }
+        } else {
+            buf
+        };
 
         // TC=1: upstream UDP response is truncated; retry over TCP to get full response.
-        if n >= 3 && buf[2] & 0b0000_0010 != 0 {
+        if buf.len() >= 3 && buf[2] & 0b0000_0010 != 0 {
             return Self::exchange_tcp(request, target, &orig_txid).await;
         }
 
         let mut wire = RawDnsWire::from(buf);
         wire.verify_and_restore_transaction_id(&fwd_txid, &orig_txid)?;
         Ok(wire.into_bytes())
+    }
+
+    /// Receives the reply carrying `fwd_txid` on `sock`, into a buffer of `buf_size` bytes.
+    ///
+    /// Datagrams with any other TXID are discarded and the wait continues, so a
+    /// late reply to an earlier query on the same pooled socket (one that timed
+    /// out, or whose exchange was cancelled after losing an upstream race) never
+    /// fails the current query. A mismatched TXID is never accepted.
+    ///
+    /// Fails with `ErrorKind::TimedOut` once `FORWARD_TIMEOUT` elapses without a
+    /// matching reply; any other error comes from the socket itself.
+    async fn recv_reply(
+        sock: &UdpSocket,
+        buf_size: usize,
+        fwd_txid: &[u8; 2],
+    ) -> io::Result<Vec<u8>> {
+        // Fixed when the wait starts so a stream of stray datagrams cannot
+        // extend it.
+        let deadline = Instant::now() + FORWARD_TIMEOUT;
+        let mut buf = vec![0u8; buf_size];
+        loop {
+            let n = match timeout_at(deadline, sock.recv(&mut buf)).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "upstream timeout"));
+                }
+            };
+            if n >= 2 && &buf[0..2] == fwd_txid {
+                buf.truncate(n);
+                return Ok(buf);
+            }
+        }
     }
 
     /// Sends `request` to `target` over TCP and returns the response.
@@ -234,5 +255,120 @@ impl DnsTransport {
         };
         sock.bind(&bind_addr.into())?;
         Ok(sock.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    /// Minimal query header: TXID 0xABCD, RD=1, one question counted but the
+    /// body is irrelevant to the transport.
+    const QUERY: [u8; 12] = [0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+
+    /// Builds a reply to `query` that carries `txid` and a trailing `marker`
+    /// byte, so a test can tell which datagram the transport accepted.
+    fn reply(query: &[u8], txid: [u8; 2], marker: u8) -> Vec<u8> {
+        let mut r = query.to_vec();
+        r[0..2].copy_from_slice(&txid);
+        // QR=1 with RD echoed; TC stays clear so the transport stays on UDP.
+        r[2] = 0x81;
+        r.push(marker);
+        r
+    }
+
+    async fn fake_upstream() -> (UdpSocket, SocketAddr) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        (sock, addr)
+    }
+
+    // The matching reply is sent only after peek shows the stray queued, so
+    // the arrival order is fixed by the socket's FIFO receive queue rather
+    // than by timing or UDP delivery order.
+    #[tokio::test]
+    async fn recv_reply_skips_stray_datagram_and_accepts_matching_reply() {
+        let (upstream, upstream_addr) = fake_upstream().await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(upstream_addr).await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let txid = [0x12, 0x34];
+        let stray_txid = [0x56, 0x78];
+
+        upstream
+            .send_to(&reply(&QUERY, stray_txid, 1), client_addr)
+            .await
+            .unwrap();
+        let mut head = [0u8; 2];
+        client.peek(&mut head).await.unwrap();
+        assert_eq!(head, stray_txid, "the stray is first in the queue");
+        upstream
+            .send_to(&reply(&QUERY, txid, 2), client_addr)
+            .await
+            .unwrap();
+
+        let resp = DnsTransport::recv_reply(&client, INITIAL_BUF_SIZE, &txid)
+            .await
+            .unwrap();
+
+        assert_eq!(&resp[0..2], &txid);
+        assert_eq!(resp.last(), Some(&2), "the matching reply is accepted");
+    }
+
+    // A losing exchange in an upstream race is dropped while it waits, which
+    // returns its socket to the pool with the reply still in flight. The next
+    // exchange on that socket must not mistake that reply for its own.
+    //
+    // The late reply must reach the socket before the second exchange's reply.
+    // Both leave the same upstream socket for the same client socket in that
+    // order, and loopback delivers them in order on the platforms this runs on.
+    #[tokio::test]
+    async fn exchange_ignores_late_reply_to_cancelled_exchange() {
+        let (upstream, addr) = fake_upstream().await;
+        let transport = DnsTransport::new(1);
+
+        let (first_received_tx, first_received_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut first = [0u8; 512];
+            let (n1, _) = upstream.recv_from(&mut first).await.unwrap();
+            first_received_tx.send(()).unwrap();
+            // The second query only arrives after the first exchange is gone,
+            // so answering both now makes the first answer a late one.
+            let mut second = [0u8; 512];
+            let (n2, peer) = upstream.recv_from(&mut second).await.unwrap();
+            let (first, second) = (&first[..n1], &second[..n2]);
+            upstream
+                .send_to(&reply(first, [first[0], first[1]], 1), peer)
+                .await
+                .unwrap();
+            upstream
+                .send_to(&reply(second, [second[0], second[1]], 2), peer)
+                .await
+                .unwrap();
+            first[0..2] == second[0..2]
+        });
+
+        // Cancel the first exchange once the upstream has its query, as the
+        // forwarding race does to a losing upstream.
+        tokio::select! {
+            _ = transport.exchange(&QUERY, addr) => panic!("first exchange got no reply to finish on"),
+            _ = first_received_rx => {}
+        }
+
+        let resp = transport.exchange(&QUERY, addr).await.unwrap();
+        let txids_collided = server.await.unwrap();
+
+        assert_eq!(&resp[0..2], &QUERY[0..2], "caller TXID is restored");
+        // The upstream TXID is random. If the second exchange draws the same
+        // one as the first, the late reply is indistinguishable from its own
+        // reply and accepting it is correct.
+        let expected_marker = if txids_collided { 1 } else { 2 };
+        assert_eq!(
+            resp.last(),
+            Some(&expected_marker),
+            "the late reply is discarded"
+        );
     }
 }

@@ -359,6 +359,17 @@ impl RawDnsWire {
         Some(u16::from_be_bytes(raw.get(pos..pos + 2)?.try_into().ok()?))
     }
 
+    /// Extracts the response code (RCODE) from raw DNS wire bytes.
+    ///
+    /// RCODE occupies the low 4 bits of the flags' second byte (wire offset 3,
+    /// RFC 1035 §4.1.1). Returns `None` when the header is incomplete.
+    pub fn response_code(raw: &[u8]) -> Option<ResponseCode> {
+        if raw.len() < 12 {
+            return None;
+        }
+        Some(ResponseCode::from(raw[3] & 0x0F))
+    }
+
     /// Decodes the first question name as a human-readable domain string (e.g. `"example.com"`).
     pub fn get_qname_str(&self) -> Option<String> {
         Self::qname_str(&self.buffer)

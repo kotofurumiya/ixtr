@@ -1,14 +1,28 @@
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use futures::future::select_ok;
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use thiserror::Error;
 
 use super::Resolve;
 use super::inflight::{CoalesceKey, CoalesceRole, InflightTracker};
 use super::transport::DnsTransport;
+use crate::dns::dns_message::ResponseCode;
+use crate::dns::dns_message::wire::RawDnsWire;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// RCODEs that report a problem at the upstream itself (policy refusal,
+/// internal failure, unsupported or unparseable query) rather than an answer
+/// about the queried name. Another upstream may still answer the same query.
+const UPSTREAM_FAILURE_RCODES: [ResponseCode; 4] = [
+    ResponseCode::FormatError,
+    ResponseCode::ServerFailure,
+    ResponseCode::NotImplemented,
+    ResponseCode::Refused,
+];
 
 /// Errors returned by ForwardingResolver operations.
 #[derive(Debug, Error)]
@@ -24,7 +38,8 @@ pub enum ForwardingResolverError {
 
 /// Forwards DNS queries to a prioritized list of upstream resolvers.
 ///
-/// All configured upstreams are raced concurrently so the fastest response wins.
+/// All configured upstreams are raced concurrently so the fastest usable
+/// answer wins; an upstream that refuses or fails the query does not end the race.
 /// Identical in-flight queries are coalesced: when multiple clients simultaneously
 /// request the same uncached domain, only one upstream query is sent and all
 /// callers receive the same result (thundering-herd protection).
@@ -61,29 +76,17 @@ impl ForwardingResolver {
         }
     }
 
-    /// Races all upstreams concurrently; returns the first successful response.
+    /// Races all upstreams concurrently and returns the first usable answer.
     ///
-    /// Remaining in-flight upstream futures are dropped as soon as the first
-    /// success arrives.  Returns an error only if every upstream fails or times out.
+    /// See [`first_usable_reply`] for how replies are ranked.
     async fn do_upstream(&self, request: &[u8]) -> Result<Vec<u8>, ForwardingResolverError> {
         let req: Arc<[u8]> = Arc::from(request);
         let transport = self.transport;
-
-        let futs: Vec<_> = self
-            .upstreams
-            .iter()
-            .map(|&addr| {
-                let r = Arc::clone(&req);
-                Box::pin(async move { transport.exchange(&r, addr).await })
-            })
-            .collect();
-
-        select_ok(futs)
-            .await
-            .map(|(resp, _rest)| resp)
-            .map_err(|e| ForwardingResolverError::AllUpstreamsFailed {
-                source: Box::new(e),
-            })
+        first_usable_reply(self.upstreams.iter().map(|&addr| {
+            let r = Arc::clone(&req);
+            async move { transport.exchange(&r, addr).await }
+        }))
+        .await
     }
 
     /// Forwards `request` with query coalescing.
@@ -121,6 +124,48 @@ impl Resolve for ForwardingResolver {
     }
 }
 
+/// Awaits the upstream replies concurrently and returns the first usable answer.
+///
+/// A reply whose RCODE is in [`UPSTREAM_FAILURE_RCODES`] does not win: the
+/// remaining replies are still awaited, so one upstream refusing or failing a
+/// query cannot mask an answer from another. If no reply is usable, the first
+/// such failure reply is returned as-is so the client still sees the
+/// upstream's RCODE. Fails only if every upstream fails at the transport level.
+///
+/// Replies still pending when a usable answer arrives are dropped.
+async fn first_usable_reply<F>(
+    replies: impl IntoIterator<Item = F>,
+) -> Result<Vec<u8>, ForwardingResolverError>
+where
+    F: Future<Output = io::Result<Vec<u8>>>,
+{
+    let mut pending: FuturesUnordered<F> = replies.into_iter().collect();
+
+    let mut failure_reply = None;
+    let mut last_err = None;
+    while let Some(result) = pending.next().await {
+        match result {
+            Ok(resp) => {
+                let rcode = RawDnsWire::response_code(&resp);
+                if rcode.is_some_and(|c| UPSTREAM_FAILURE_RCODES.contains(&c)) {
+                    failure_reply.get_or_insert(resp);
+                } else {
+                    return Ok(resp);
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    if let Some(resp) = failure_reply {
+        return Ok(resp);
+    }
+    let source = last_err.unwrap_or_else(|| io::Error::other("no upstreams configured"));
+    Err(ForwardingResolverError::AllUpstreamsFailed {
+        source: Box::new(source),
+    })
+}
+
 /// Parses an upstream address string, defaulting to port 53 when no port is specified.
 ///
 /// Accepts both `"8.8.8.8"` (bare IP) and `"8.8.8.8:53"` (with port).
@@ -134,7 +179,126 @@ pub(crate) fn parse_upstream_addr(s: &str) -> Option<SocketAddr> {
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::oneshot;
+    use tokio_test::task::spawn;
+    use tokio_test::{assert_pending, assert_ready};
+
     use super::*;
+
+    type Reply = io::Result<Vec<u8>>;
+
+    /// Creates `n` stand-in upstream replies, each completed only when the
+    /// test sends a result through the matching sender. This lets a test fix
+    /// the exact order in which replies arrive without any real I/O or timers.
+    fn controlled_replies(
+        n: usize,
+    ) -> (
+        Vec<oneshot::Sender<Reply>>,
+        Vec<impl Future<Output = Reply>>,
+    ) {
+        (0..n)
+            .map(|_| {
+                let (tx, rx) = oneshot::channel();
+                (
+                    tx,
+                    async move { rx.await.expect("reply sender kept alive") },
+                )
+            })
+            .unzip()
+    }
+
+    /// Builds a reply header carrying `rcode`.
+    fn reply(rcode: ResponseCode) -> Reply {
+        let mut header = [0u8; 12];
+        // QR=1 with RD set, as an upstream echoes it.
+        header[2] = 0x81;
+        header[3] = u8::from(rcode);
+        Ok(header.to_vec())
+    }
+
+    fn rcode_of(result: Result<Vec<u8>, ForwardingResolverError>) -> ResponseCode {
+        RawDnsWire::response_code(&result.unwrap()).unwrap()
+    }
+
+    #[test]
+    fn refused_reply_does_not_end_race() {
+        let (txs, replies) = controlled_replies(2);
+        let [first, second] = <[_; 2]>::try_from(txs).unwrap();
+        let mut race = spawn(first_usable_reply(replies));
+        assert_pending!(race.poll());
+
+        first.send(reply(ResponseCode::Refused)).unwrap();
+        assert_pending!(race.poll(), "REFUSED must not win");
+
+        second.send(reply(ResponseCode::NoError)).unwrap();
+        assert_eq!(rcode_of(assert_ready!(race.poll())), ResponseCode::NoError);
+    }
+
+    #[test]
+    fn servfail_reply_does_not_end_race() {
+        let (txs, replies) = controlled_replies(2);
+        let [first, second] = <[_; 2]>::try_from(txs).unwrap();
+        let mut race = spawn(first_usable_reply(replies));
+
+        first.send(reply(ResponseCode::ServerFailure)).unwrap();
+        assert_pending!(race.poll(), "SERVFAIL must not win");
+
+        second.send(reply(ResponseCode::NameError)).unwrap();
+        assert_eq!(
+            rcode_of(assert_ready!(race.poll())),
+            ResponseCode::NameError
+        );
+    }
+
+    #[test]
+    fn first_failure_reply_is_returned_when_no_upstream_answers() {
+        let (txs, replies) = controlled_replies(2);
+        let [first, second] = <[_; 2]>::try_from(txs).unwrap();
+        let mut race = spawn(first_usable_reply(replies));
+
+        first.send(reply(ResponseCode::Refused)).unwrap();
+        assert_pending!(race.poll());
+
+        second.send(reply(ResponseCode::ServerFailure)).unwrap();
+        assert_eq!(rcode_of(assert_ready!(race.poll())), ResponseCode::Refused);
+    }
+
+    // The silent upstream's sender stays alive and unused, so its reply never
+    // completes. The race must finish on the other upstream's answer and drop
+    // the silent one, which cancels that upstream's exchange.
+    #[test]
+    fn usable_answer_ends_race_without_waiting_for_others() {
+        let (txs, replies) = controlled_replies(2);
+        let [silent, answering] = <[_; 2]>::try_from(txs).unwrap();
+        let mut race = spawn(first_usable_reply(replies));
+
+        answering.send(reply(ResponseCode::NameError)).unwrap();
+        assert_eq!(
+            rcode_of(assert_ready!(race.poll())),
+            ResponseCode::NameError
+        );
+        assert!(
+            silent.is_closed(),
+            "pending reply is dropped once the race ends"
+        );
+    }
+
+    #[test]
+    fn race_fails_only_when_every_upstream_fails() {
+        let (txs, replies) = controlled_replies(2);
+        let [first, second] = <[_; 2]>::try_from(txs).unwrap();
+        let mut race = spawn(first_usable_reply(replies));
+
+        first.send(Err(io::Error::other("timeout"))).unwrap();
+        assert_pending!(race.poll());
+
+        second.send(Err(io::Error::other("timeout"))).unwrap();
+        let err = assert_ready!(race.poll()).unwrap_err();
+        assert!(matches!(
+            err,
+            ForwardingResolverError::AllUpstreamsFailed { .. }
+        ));
+    }
 
     #[test]
     fn new_stores_upstreams_in_order() {
