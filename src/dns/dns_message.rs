@@ -165,6 +165,16 @@ impl DnsMessage {
             .is_some_and(|opt| opt.ttl & EDNS_FLAG_DO != 0)
     }
 
+    /// Returns the EDNS version the requester speaks, read from its OPT record
+    /// (RFC 6891 §6.1.3), or `None` when the message carries no OPT record.
+    pub fn edns_version(&self) -> Option<u8> {
+        self.additional
+            .iter()
+            .find(|rr| rr.record_type == RecordType::OPT)
+            // The OPT TTL packs extended RCODE, VERSION, then flags, high byte first.
+            .map(|opt| (opt.ttl >> 16) as u8)
+    }
+
     /// Replaces any EDNS OPT record with one that advertises `udp_payload_size` and
     /// sets the DO bit, so that the answering server includes DNSSEC records
     /// (RFC 3225 §3, RFC 6891 §6.1.3).

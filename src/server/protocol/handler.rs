@@ -38,6 +38,29 @@ pub enum HandleOutcome {
     Upstream(RawDnsWire),
 }
 
+/// The highest EDNS version this server implements (RFC 6891 §6.1.3).
+const SUPPORTED_EDNS_VERSION: u8 = 0;
+
+/// Why a request is answered with an error before any cache or upstream work.
+enum Rejection {
+    /// Answered with this header RCODE and no other content.
+    Rcode(ResponseCode),
+    /// The request asks for an EDNS version above [`SUPPORTED_EDNS_VERSION`].
+    UnsupportedEdnsVersion,
+}
+
+impl Rejection {
+    /// Builds the error response this rejection sends back for `request`.
+    fn response(self, request: &DnsMessage) -> RawDnsWire {
+        match self {
+            Self::Rcode(rcode) => RawDnsWire::build_error_response(request, rcode),
+            Self::UnsupportedEdnsVersion => {
+                RawDnsWire::build_badvers_response(request, SERVER_UDP_PAYLOAD_SIZE)
+            }
+        }
+    }
+}
+
 /// Handles DNS query processing: request validation, response assembly, and upstream forwarding.
 ///
 /// `QueryHandler` owns only the optional upstream resolver and logger; it has no network
@@ -112,12 +135,8 @@ impl<R: Resolve> QueryHandler<R> {
         transport: Transport,
     ) -> HandleOutcome {
         // Validate: reject malformed or unsupported requests before any cache/upstream work.
-        if let Err(rcode) = self.check_request(request) {
-            return HandleOutcome::Reply(
-                RawDnsWire::build_error_response(request, rcode)
-                    .as_ref()
-                    .to_vec(),
-            );
+        if let Err(rejection) = self.check_request(request) {
+            return HandleOutcome::Reply(rejection.response(request).as_ref().to_vec());
         }
 
         let ctx = self.response_context(request, transport);
@@ -251,25 +270,26 @@ impl<R: Resolve> QueryHandler<R> {
         }
     }
 
-    /// Validates a DNS request and returns the error RCODE to send if invalid.
+    /// Validates a DNS request and returns why it is answered without a lookup.
     ///
-    /// Rejects: response messages (QR=1), non-Query opcodes, zone transfers, and (optionally) ANY.
-    fn check_request(&self, request: &DnsMessage) -> Result<(), ResponseCode> {
+    /// Rejects: response messages (QR=1), non-Query opcodes, malformed OPT usage,
+    /// EDNS versions above 0, zone transfers, and (optionally) ANY.
+    fn check_request(&self, request: &DnsMessage) -> Result<(), Rejection> {
         // Reject response messages (QR=1) to prevent reflection/confusion attacks.
         if request.header.query_response {
-            return Err(ResponseCode::FormatError);
+            return Err(Rejection::Rcode(ResponseCode::FormatError));
         }
 
         // Reject unsupported opcodes with NOTIMPL (RFC 1035 §4.1.1).
         if request.header.opcode != Opcode::Query {
-            return Err(ResponseCode::NotImplemented);
+            return Err(Rejection::Rcode(ResponseCode::NotImplemented));
         }
 
         // Reject messages with zero or more than one question. RFC 1035 §4.1.2 requires
         // exactly one question in a standard query; zero questions is malformed, and
         // allowing QDCOUNT > 1 creates confused-deputy and amplification risks.
         if request.questions.is_empty() || request.questions.len() > 1 {
-            return Err(ResponseCode::FormatError);
+            return Err(Rejection::Rcode(ResponseCode::FormatError));
         }
 
         // Reject messages with duplicate OPT records (RFC 6891 §6.1.1: "Only one OPT RR
@@ -280,7 +300,16 @@ impl<R: Resolve> QueryHandler<R> {
             .filter(|rr| rr.record_type == RecordType::OPT)
             .count();
         if opt_count > 1 {
-            return Err(ResponseCode::FormatError);
+            return Err(Rejection::Rcode(ResponseCode::FormatError));
+        }
+
+        // RFC 6891 §6.1.3: a responder that does not implement the requested
+        // EDNS version answers BADVERS without processing the query further.
+        if request
+            .edns_version()
+            .is_some_and(|v| v > SUPPORTED_EDNS_VERSION)
+        {
+            return Err(Rejection::UnsupportedEdnsVersion);
         }
 
         // This server holds only class IN data. Without a resolver to pass the
@@ -292,7 +321,7 @@ impl<R: Resolve> QueryHandler<R> {
                 .iter()
                 .any(|q| q.record_class != RecordClass::IN)
         {
-            return Err(ResponseCode::Refused);
+            return Err(Rejection::Rcode(ResponseCode::Refused));
         }
 
         // Reject zone-transfer queries; AXFR/IXFR span multiple TCP messages.
@@ -301,7 +330,7 @@ impl<R: Resolve> QueryHandler<R> {
             .iter()
             .any(|q| matches!(q.record_type, RecordType::AXFR | RecordType::IXFR))
         {
-            return Err(ResponseCode::NotImplemented);
+            return Err(Rejection::Rcode(ResponseCode::NotImplemented));
         }
 
         // Reject ANY queries when disabled; QTYPE=255 is a known amplification vector (RFC 8482).
@@ -311,7 +340,7 @@ impl<R: Resolve> QueryHandler<R> {
                 .iter()
                 .any(|q| q.record_type == RecordType::ANY)
         {
-            return Err(ResponseCode::NotImplemented);
+            return Err(Rejection::Rcode(ResponseCode::NotImplemented));
         }
 
         Ok(())
