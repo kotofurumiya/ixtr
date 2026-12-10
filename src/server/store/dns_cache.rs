@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::dns::dns_message::{DnsResourceRecord, RecordType, wire::RawDnsWire};
 use crate::dns::dnssec::ValidationState;
-use crate::utils::container::DoubleBuffer;
+use crate::utils::container::{Apply, DoubleBuffer};
 use crate::utils::time::{Clock, RealClock};
 
 /// A single cache entry: each variant is fully self-contained with its own expiry.
@@ -230,6 +230,131 @@ impl CacheMap {
 
     fn total_count(&self) -> usize {
         self.typed_count + self.nxdomain.len()
+    }
+}
+
+/// Whether a store operation took its entry. Operations that store nothing
+/// report `Accepted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Accepted,
+    /// The key was new and the cache was at `max_entries`.
+    Rejected,
+}
+
+/// A change to a [`CacheMap`]. [`DoubleBuffer`] applies each one to both of
+/// its buffers, so every input, the current time included, is carried in the
+/// operation itself.
+enum CacheOp {
+    /// Stores a positive entry and removes any NXDOMAIN for the name, so the
+    /// new record is visible at once.
+    StorePositive {
+        name: Box<[u8]>,
+        qtype: u16,
+        entry: CacheEntry,
+        max_entries: usize,
+    },
+    StoreNodata {
+        name: Box<[u8]>,
+        qtype: u16,
+        entry: CacheEntry,
+        max_entries: usize,
+    },
+    StoreNxdomain {
+        name: Box<[u8]>,
+        entry: CacheEntry,
+        max_entries: usize,
+    },
+    Remove {
+        name: Box<[u8]>,
+        qtype: u16,
+    },
+    /// Removes every entry expired at `now` (Unix milliseconds).
+    Cleanup {
+        now: u64,
+    },
+}
+
+impl CacheMap {
+    /// Stores a typed entry. An update to an existing key is always taken; a
+    /// new key only while the cache is below `max_entries`.
+    fn store_typed(
+        &mut self,
+        name: &[u8],
+        qtype: u16,
+        entry: &CacheEntry,
+        max_entries: usize,
+    ) -> Admission {
+        let exists = self.typed.get(name).is_some_and(|m| m.contains_key(&qtype));
+        if !exists && self.total_count() >= max_entries {
+            return Admission::Rejected;
+        }
+        if !exists {
+            self.typed_count += 1;
+        }
+        self.typed
+            .entry(name.into())
+            .or_default()
+            .insert(qtype, entry.clone());
+        Admission::Accepted
+    }
+}
+
+impl Apply<CacheMap> for CacheOp {
+    type Output = Admission;
+
+    fn apply(&self, map: &mut CacheMap) -> Admission {
+        match self {
+            CacheOp::StorePositive {
+                name,
+                qtype,
+                entry,
+                max_entries,
+            } => {
+                // Removing the NXDOMAIN also frees a slot before the capacity check.
+                map.nxdomain.remove(name.as_ref());
+                map.store_typed(name, *qtype, entry, *max_entries)
+            }
+            CacheOp::StoreNodata {
+                name,
+                qtype,
+                entry,
+                max_entries,
+            } => map.store_typed(name, *qtype, entry, *max_entries),
+            CacheOp::StoreNxdomain {
+                name,
+                entry,
+                max_entries,
+            } => {
+                let exists = map.nxdomain.contains_key(name.as_ref());
+                if !exists && map.total_count() >= *max_entries {
+                    return Admission::Rejected;
+                }
+                map.nxdomain.insert(name.clone(), entry.clone());
+                Admission::Accepted
+            }
+            CacheOp::Remove { name, qtype } => {
+                if let Some(inner) = map.typed.get_mut(name.as_ref()) {
+                    if inner.remove(qtype).is_some() {
+                        map.typed_count -= 1;
+                    }
+                    if inner.is_empty() {
+                        map.typed.remove(name.as_ref());
+                    }
+                }
+                Admission::Accepted
+            }
+            CacheOp::Cleanup { now } => {
+                map.nxdomain.retain(|_, e| !e.is_expired(*now));
+                for inner in map.typed.values_mut() {
+                    inner.retain(|_, e| !e.is_expired(*now));
+                }
+                map.typed.retain(|_, inner| !inner.is_empty());
+                // Recount after batch removes rather than tracking each decrement.
+                map.typed_count = map.typed.values().map(|m| m.len()).sum();
+                Admission::Accepted
+            }
+        }
     }
 }
 
@@ -472,25 +597,11 @@ impl<C: Clock> DnsCacheMemory<C> {
             expires_at: self.expiry_for(ttl_secs),
             stored_at: self.clock.now_unix_millis(),
         };
-        let max = self.max_entries;
-        let rejected = &self.insert_rejected;
-        self.dbuf.write_fn(move |map| {
-            // Remove any NXDOMAIN for this name so the new record is immediately visible.
-            // This also frees one capacity slot before the typed capacity check below.
-            map.nxdomain.remove(name_key.as_ref());
-            let exists_type = map
-                .typed
-                .get(name_key.as_ref())
-                .is_some_and(|m| m.contains_key(&qt));
-            if map.total_count() < max || exists_type {
-                let inner = map.typed.entry(name_key).or_default();
-                if !exists_type {
-                    map.typed_count += 1;
-                }
-                inner.insert(qt, entry);
-            } else {
-                rejected.fetch_add(1, Ordering::Relaxed);
-            }
+        self.store(CacheOp::StorePositive {
+            name: name_key,
+            qtype: qt,
+            entry,
+            max_entries: self.max_entries,
         });
     }
 
@@ -508,15 +619,10 @@ impl<C: Clock> DnsCacheMemory<C> {
             expires_at: self.expiry_for(ttl_secs),
             stored_at: self.clock.now_unix_millis(),
         };
-        let max = self.max_entries;
-        let rejected = &self.insert_rejected;
-        self.dbuf.write_fn(move |map| {
-            let exists = map.nxdomain.contains_key(name_key.as_ref());
-            if map.total_count() < max || exists {
-                map.nxdomain.insert(name_key, entry);
-            } else {
-                rejected.fetch_add(1, Ordering::Relaxed);
-            }
+        self.store(CacheOp::StoreNxdomain {
+            name: name_key,
+            entry,
+            max_entries: self.max_entries,
         });
     }
 
@@ -536,23 +642,20 @@ impl<C: Clock> DnsCacheMemory<C> {
             expires_at: self.expiry_for(ttl_secs),
             stored_at: self.clock.now_unix_millis(),
         };
-        let max = self.max_entries;
-        let rejected = &self.insert_rejected;
-        self.dbuf.write_fn(move |map| {
-            let exists_type = map
-                .typed
-                .get(name_key.as_ref())
-                .is_some_and(|m| m.contains_key(&qt));
-            if map.total_count() < max || exists_type {
-                let inner = map.typed.entry(name_key).or_default();
-                if !exists_type {
-                    map.typed_count += 1;
-                }
-                inner.insert(qt, entry);
-            } else {
-                rejected.fetch_add(1, Ordering::Relaxed);
-            }
+        self.store(CacheOp::StoreNodata {
+            name: name_key,
+            qtype: qt,
+            entry,
+            max_entries: self.max_entries,
         });
+    }
+
+    /// Applies a store operation and counts it if the cache was too full to
+    /// take a new key.
+    fn store(&self, op: CacheOp) {
+        if self.dbuf.write(op) == Admission::Rejected {
+            self.insert_rejected.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Removes a single typed entry outright, independent of TTL.
@@ -562,29 +665,15 @@ impl<C: Clock> DnsCacheMemory<C> {
     pub fn remove(&self, qname: &str, qtype: RecordType) {
         let name_key = Self::make_name_key(qname);
         let qt = qtype.to_u16();
-        self.dbuf.write_fn(move |map| {
-            if let Some(inner) = map.typed.get_mut(name_key.as_ref()) {
-                if inner.remove(&qt).is_some() {
-                    map.typed_count -= 1;
-                }
-                if inner.is_empty() {
-                    map.typed.remove(name_key.as_ref());
-                }
-            }
+        self.dbuf.write(CacheOp::Remove {
+            name: name_key,
+            qtype: qt,
         });
     }
 
     pub fn cleanup(&self) {
         let now = self.clock.now_unix_millis();
-        self.dbuf.write_fn(move |map| {
-            map.nxdomain.retain(|_, e| !e.is_expired(now));
-            for inner in map.typed.values_mut() {
-                inner.retain(|_, e| !e.is_expired(now));
-            }
-            map.typed.retain(|_, inner| !inner.is_empty());
-            // Recount after batch removes rather than tracking each decrement.
-            map.typed_count = map.typed.values().map(|m| m.len()).sum();
-        });
+        self.dbuf.write(CacheOp::Cleanup { now });
     }
 }
 
@@ -1131,6 +1220,51 @@ mod tests {
 
         assert_eq!(cache.len(), 3);
         assert!(!cache.is_empty());
+    }
+
+    #[test]
+    fn every_write_reaches_both_buffers() {
+        // Each write flips the buffer readers see, so reading after every
+        // write checks both buffers in turn.
+        let cache = make_cache(10);
+        cache.store_positive("a.example.com", RecordType::A, make_wire(1), Some(300));
+        assert!(matches!(
+            cache.lookup("a.example.com", RecordType::A),
+            LookupResult::RawWire { .. }
+        ));
+
+        cache.store_positive("b.example.com", RecordType::A, make_wire(2), Some(300));
+        assert!(matches!(
+            cache.lookup("a.example.com", RecordType::A),
+            LookupResult::RawWire { .. }
+        ));
+        assert!(matches!(
+            cache.lookup("b.example.com", RecordType::A),
+            LookupResult::RawWire { .. }
+        ));
+
+        cache.remove("a.example.com", RecordType::A);
+        assert!(matches!(
+            cache.lookup("a.example.com", RecordType::A),
+            LookupResult::Miss
+        ));
+        assert_eq!(cache.len(), 1);
+
+        cache.store_nxdomain(
+            "c.example.com",
+            Some(300),
+            None,
+            ValidationState::Indeterminate,
+        );
+        assert!(matches!(
+            cache.lookup("a.example.com", RecordType::A),
+            LookupResult::Miss
+        ));
+        assert!(matches!(
+            cache.lookup("c.example.com", RecordType::A),
+            LookupResult::Nxdomain { .. }
+        ));
+        assert_eq!(cache.len(), 2);
     }
 
     #[test]
