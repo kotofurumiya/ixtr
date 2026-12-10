@@ -5,7 +5,8 @@ use super::{DnskeyRdata, DnssecError};
 /// Digest algorithm numbers used in DS records (RFC 4034 §5.1, RFC 4509, RFC 6605).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DigestType {
-    /// SHA-1 (RFC 3658). Deprecated but retained for compatibility.
+    /// SHA-1 (RFC 4034 Appendix A.2). Must not be used for new delegations
+    /// but must still be accepted for validation (RFC 9904 §4).
     Sha1 = 1,
     /// SHA-256 (RFC 4509). Mandatory to implement.
     Sha256 = 2,

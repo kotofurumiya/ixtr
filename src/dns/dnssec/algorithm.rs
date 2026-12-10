@@ -1,8 +1,8 @@
 use super::DnssecError;
 
-/// DNSSEC signing algorithm numbers (RFC 8624 §3.1).
+/// DNSSEC signing algorithm numbers (RFC 9904 §3).
 ///
-/// RFC 8624 §3.1 classifies algorithms separately for zone signing and for
+/// RFC 9904 §3 classifies algorithms separately for zone signing and for
 /// signature validation; a validator must accept every algorithm marked MUST
 /// or RECOMMENDED in the validation column even when that same algorithm is
 /// NOT RECOMMENDED for signing new zones. This type implements the validation
@@ -11,9 +11,11 @@ use super::DnssecError;
 /// ECDSAP384SHA384 (14) and ED25519 (15) are RECOMMENDED.
 ///
 /// RSASHA1 (5) and RSASHA1-NSEC3-SHA1 (7) are also MUST-implement for
-/// validation per RFC 8624 §3.1, and ED448 (16) is RECOMMENDED, but none of
+/// validation per RFC 9904 §3, and ED448 (16) is RECOMMENDED, but none of
 /// the three are implemented here yet; `TryFrom<u8>` rejects them along with
-/// genuinely MUST-NOT-implement and unassigned algorithm numbers.
+/// genuinely MUST-NOT-implement and unassigned algorithm numbers. RFC 9905
+/// §2 lets operators treat the two SHA-1 algorithms as unsupported, which is
+/// how this type behaves today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Algorithm {
     /// RSASHA256 (RFC 5702). Algorithm number 8.

@@ -65,8 +65,8 @@
 //! ### RFC 8482
 //! - any_rfc8482_query            -- QTYPE=ANY minimal response
 //!
-//! ### RFC 8624
-//! - dnssec_rfc8624_algorithm_support -- MUST/RECOMMENDED/MUST-NOT algorithm table (§3.1)
+//! ### RFC 9904
+//! - dnssec_rfc9904_algorithm_support: MUST/RECOMMENDED/MUST-NOT algorithm table (§3)
 //!
 //! ### RFC 1996
 //! - notify_rfc1996_opcode_rejection -- NOTIFY opcode rejection
@@ -180,5 +180,5 @@ mod tsig_rfc8945_signing;
 #[path = "rfc_compliance/priming_rfc9609_root_hints.rs"]
 mod priming_rfc9609_root_hints;
 
-#[path = "rfc_compliance/dnssec_rfc8624_algorithm_support.rs"]
-mod dnssec_rfc8624_algorithm_support;
+#[path = "rfc_compliance/dnssec_rfc9904_algorithm_support.rs"]
+mod dnssec_rfc9904_algorithm_support;
