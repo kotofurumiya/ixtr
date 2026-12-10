@@ -2,6 +2,9 @@ use std::io;
 
 use crate::dns::dns_message::{DnsMessage, RecordType, ResponseCode};
 
+/// Size of the fixed DNS message header (RFC 1035 §4.1.1).
+const HEADER_LEN: usize = 12;
+
 /// A DNS response in raw wire format, stored as a contiguous byte buffer.
 ///
 /// Retaining the raw bytes avoids re-serialising responses on every cache hit.
@@ -20,30 +23,93 @@ impl RawDnsWire {
         }
     }
 
-    /// Verifies that `buffer[0..2]` matches `fwd_txid`, then overwrites it with `orig_txid`.
+    /// Checks that this message is a reply to `query`, then overwrites its TXID
+    /// with `orig_txid`.
     ///
-    /// A mismatch indicates a spoofed or misrouted response and is returned as an error.
-    /// Callers should substitute random TXIDs for upstream queries and use this method to
-    /// restore the original client TXID before returning the response.
-    pub fn verify_and_restore_transaction_id(
+    /// `query` is the message as sent upstream. A reply must carry the same TXID,
+    /// have QR set, repeat the query's OPCODE, and repeat its question section
+    /// (names compared case-insensitively, RFC 1035 §7.3, RFC 4343 §3). A reply
+    /// with an empty question section is accepted only when it is truncated or
+    /// its RCODE is neither NOERROR nor NXDOMAIN: such a reply carries no records
+    /// that are used as an answer, and servers commonly omit the question in it.
+    ///
+    /// Any other reply is rejected with `ErrorKind::InvalidData`, so the caller
+    /// treats it as a failed exchange instead of serving or caching it.
+    pub fn verify_reply_and_restore_transaction_id(
         &mut self,
-        fwd_txid: &[u8; 2],
+        query: &[u8],
         orig_txid: &[u8; 2],
     ) -> io::Result<()> {
-        if self.buffer.len() < 2 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "response too short",
-            ));
+        let invalid = |reason: &str| Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+        let reply = &*self.buffer;
+        if reply.len() < HEADER_LEN || query.len() < HEADER_LEN {
+            return invalid("upstream reply shorter than a DNS header");
         }
-        if &self.buffer[0..2] != fwd_txid {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "upstream TXID mismatch",
-            ));
+        if reply[0..2] != query[0..2] {
+            return invalid("upstream TXID mismatch");
+        }
+        // QR is the top bit of the first flags byte, OPCODE the four bits below
+        // it (RFC 1035 §4.1.1).
+        if reply[2] & 0x80 == 0 {
+            return invalid("upstream reply has QR clear");
+        }
+        if reply[2] & 0x78 != query[2] & 0x78 {
+            return invalid("upstream reply OPCODE differs from the query");
+        }
+        let reply_qdcount = u16::from_be_bytes([reply[4], reply[5]]);
+        let truncated = reply[2] & 0x02 != 0;
+        let rcode = ResponseCode::from(reply[3] & 0x0F);
+        let carries_answer = matches!(rcode, ResponseCode::NoError | ResponseCode::NameError);
+        let omitted_question = reply_qdcount == 0 && (truncated || !carries_answer);
+        if !omitted_question && !Self::same_question_section(query, reply) {
+            return invalid("upstream reply question differs from the query");
         }
         self.buffer[0..2].copy_from_slice(orig_txid);
         Ok(())
+    }
+
+    /// Returns whether `a` and `b` have the same QDCOUNT and question entries,
+    /// comparing names case-insensitively and QTYPE and QCLASS exactly.
+    ///
+    /// Names are read label by label without following compression pointers:
+    /// nothing precedes the first question, and this server's own queries never
+    /// compress, so a pointer here means the reply is not a plain echo.
+    fn same_question_section(a: &[u8], b: &[u8]) -> bool {
+        let qdcount = u16::from_be_bytes([a[4], a[5]]);
+        if qdcount != u16::from_be_bytes([b[4], b[5]]) {
+            return false;
+        }
+        let mut pos = HEADER_LEN;
+        for _ in 0..qdcount {
+            loop {
+                let (Some(&len_a), Some(&len_b)) = (a.get(pos), b.get(pos)) else {
+                    return false;
+                };
+                if len_a != len_b || len_a & 0xC0 != 0 {
+                    return false;
+                }
+                let label_end = pos + 1 + len_a as usize;
+                let (Some(label_a), Some(label_b)) =
+                    (a.get(pos + 1..label_end), b.get(pos + 1..label_end))
+                else {
+                    return false;
+                };
+                if !label_a.eq_ignore_ascii_case(label_b) {
+                    return false;
+                }
+                pos = label_end;
+                if len_a == 0 {
+                    break;
+                }
+            }
+            // QTYPE and QCLASS.
+            let fixed = pos..pos + 4;
+            match (a.get(fixed.clone()), b.get(fixed)) {
+                (Some(fa), Some(fb)) if fa == fb => pos += 4,
+                _ => return false,
+            }
+        }
+        true
     }
 
     pub fn get_transaction_id(&self) -> u16 {
@@ -695,6 +761,104 @@ mod tests {
         DnsHeader, DnsMessage, DnsQuestion, DnsResourceRecord, Domain, RecordClass, RecordType,
         ResponseCode,
     };
+
+    /// Query for `Example.com` A IN as sent upstream, TXID 0x1234.
+    fn upstream_query() -> Vec<u8> {
+        let mut q = DnsMessage::query(0x1234, "Example.com", RecordType::A).to_bytes();
+        q[2] |= 0x01; // RD
+        q
+    }
+
+    /// A reply to `upstream_query()`: same bytes with QR set.
+    fn reply_to(query: &[u8]) -> Vec<u8> {
+        let mut r = query.to_vec();
+        r[2] |= 0x80;
+        r
+    }
+
+    fn verify(reply: Vec<u8>) -> io::Result<Vec<u8>> {
+        let mut wire = RawDnsWire::from(reply);
+        wire.verify_reply_and_restore_transaction_id(&upstream_query(), &[0xAB, 0xCD])?;
+        Ok(wire.into_bytes())
+    }
+
+    #[test]
+    fn verify_reply_accepts_echoed_question_and_restores_txid() {
+        let reply = verify(reply_to(&upstream_query())).unwrap();
+        assert_eq!(&reply[0..2], &[0xAB, 0xCD]);
+    }
+
+    #[test]
+    fn verify_reply_compares_names_case_insensitively() {
+        let mut r = reply_to(&upstream_query());
+        // Byte 13 is the first letter of the first label; flip its case.
+        r[13] ^= 0x20;
+        assert!(verify(r).is_ok());
+    }
+
+    #[test]
+    fn verify_reply_rejects_header_only_reply() {
+        let r = reply_to(&upstream_query())[..6].to_vec();
+        assert_eq!(verify(r).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn verify_reply_rejects_other_txid() {
+        let mut r = reply_to(&upstream_query());
+        r[1] ^= 0xFF;
+        assert!(verify(r).is_err());
+    }
+
+    #[test]
+    fn verify_reply_rejects_qr_clear() {
+        assert!(verify(upstream_query()).is_err());
+    }
+
+    #[test]
+    fn verify_reply_rejects_other_opcode() {
+        let mut r = reply_to(&upstream_query());
+        r[2] |= 9 << 3;
+        assert!(verify(r).is_err());
+    }
+
+    #[test]
+    fn verify_reply_rejects_other_qname() {
+        let mut r = reply_to(&upstream_query());
+        r[14] = b'y';
+        assert!(verify(r).is_err());
+    }
+
+    #[test]
+    fn verify_reply_rejects_other_qtype_or_qclass() {
+        let query = upstream_query();
+        let qtype_at = query.len() - 4;
+        // 'A' (0x41) and 'a' (0x61) as QTYPE low bytes must not compare equal.
+        for (offset, value) in [(1, 0x61), (3, 0x03)] {
+            let mut r = reply_to(&query);
+            r[qtype_at + offset] = value;
+            assert!(verify(r).is_err(), "byte {offset} of QTYPE/QCLASS");
+        }
+    }
+
+    #[test]
+    fn verify_reply_rejects_missing_question_in_noerror_reply() {
+        let mut r = reply_to(&upstream_query())[..12].to_vec();
+        r[5] = 0;
+        assert!(verify(r).is_err());
+    }
+
+    #[test]
+    fn verify_reply_accepts_missing_question_in_error_or_truncated_reply() {
+        let mut formerr = reply_to(&upstream_query())[..12].to_vec();
+        formerr[5] = 0;
+        formerr[3] |= u8::from(ResponseCode::FormatError);
+        assert!(verify(formerr).is_ok());
+
+        let mut truncated = reply_to(&upstream_query())[..12].to_vec();
+        truncated[5] = 0;
+        truncated[2] |= 0x02;
+        assert!(verify(truncated).is_ok());
+    }
 
     fn wire_with_answers(types: &[RecordType]) -> RawDnsWire {
         let mut msg = DnsMessage::query(1, "example.com", RecordType::A);

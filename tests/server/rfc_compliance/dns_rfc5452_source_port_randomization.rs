@@ -31,7 +31,8 @@ use tokio::net::UdpSocket;
 const POOL_SIZE: usize = 8;
 
 /// Spawns a UDP echo server that records the source port of every datagram it
-/// receives, then sends the same bytes back to the sender.
+/// receives, then sends the same bytes back to the sender with QR set, which
+/// the resolver accepts as a reply to its query.
 async fn spawn_recording_echo_upstream() -> (SocketAddr, Arc<Mutex<HashSet<u16>>>) {
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = sock.local_addr().unwrap();
@@ -45,6 +46,7 @@ async fn spawn_recording_echo_upstream() -> (SocketAddr, Arc<Mutex<HashSet<u16>>
                 break;
             };
             ports_task.lock().unwrap().insert(peer.port());
+            buf[2] |= 0x80;
             let _ = sock.send_to(&buf[..n], peer).await;
         }
     });

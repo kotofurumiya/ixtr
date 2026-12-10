@@ -113,13 +113,14 @@ impl DnsTransport {
             buf
         };
 
+        let mut wire = RawDnsWire::from(buf);
+        wire.verify_reply_and_restore_transaction_id(&fwd_req, &orig_txid)?;
+
         // TC=1: upstream UDP response is truncated; retry over TCP to get full response.
-        if buf.len() >= 3 && buf[2] & 0b0000_0010 != 0 {
+        if wire.as_ref()[2] & 0b0000_0010 != 0 {
             return Self::exchange_tcp(request, target, &orig_txid).await;
         }
 
-        let mut wire = RawDnsWire::from(buf);
-        wire.verify_and_restore_transaction_id(&fwd_txid, &orig_txid)?;
         Ok(wire.into_bytes())
     }
 
@@ -216,7 +217,7 @@ impl DnsTransport {
         }
 
         let mut wire = RawDnsWire::from(buf);
-        wire.verify_and_restore_transaction_id(&fwd_txid, orig_txid)?;
+        wire.verify_reply_and_restore_transaction_id(&fwd_req, orig_txid)?;
         Ok(wire.into_bytes())
     }
 
@@ -264,9 +265,10 @@ mod tests {
 
     use super::*;
 
-    /// Minimal query header: TXID 0xABCD, RD=1, one question counted but the
-    /// body is irrelevant to the transport.
-    const QUERY: [u8; 12] = [0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    /// Minimal query: TXID 0xABCD, RD=1, one question for `a.` A IN.
+    const QUERY: [u8; 19] = [
+        0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1,
+    ];
 
     /// Builds a reply to `query` that carries `txid` and a trailing `marker`
     /// byte, so a test can tell which datagram the transport accepted.
@@ -370,5 +372,26 @@ mod tests {
             Some(&expected_marker),
             "the late reply is discarded"
         );
+    }
+
+    // A datagram that carries the pending TXID but is not a reply to the query
+    // fails the exchange at once instead of being served or waited out.
+    #[tokio::test]
+    async fn exchange_rejects_reply_with_qr_clear() {
+        let (upstream, addr) = fake_upstream().await;
+        let transport = DnsTransport::new(1);
+
+        let server = tokio::spawn(async move {
+            let mut query = [0u8; 512];
+            let (n, peer) = upstream.recv_from(&mut query).await.unwrap();
+            let mut echoed = query[..n].to_vec();
+            echoed[2] &= 0x7F;
+            upstream.send_to(&echoed, peer).await.unwrap();
+        });
+
+        let err = transport.exchange(&QUERY, addr).await.unwrap_err();
+        server.await.unwrap();
+
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
