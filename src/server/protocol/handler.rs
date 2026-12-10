@@ -98,8 +98,8 @@ impl<R: Resolve> QueryHandler<R> {
     /// Resolves a DNS query using a pre-fetched cache result or upstream forwarding.
     ///
     /// `cache_hit` carries the result of a cache lookup performed by [`IxtrServer`]:
-    /// - `LookupResult::RawWire { .. }` / `Nxdomain { wire: Some(..) }` - serve cached wire.
-    /// - `LookupResult::Nxdomain { wire: None }` / `Nodata` - synthetic negative response.
+    /// - `LookupResult::RawWire { .. }` / `Nxdomain` or `Nodata` with a wire - serve cached wire.
+    /// - `LookupResult::Nxdomain` / `Nodata` without a wire - synthetic negative response.
     /// - `LookupResult::Miss` - forward to upstream or return NXDOMAIN when no resolver.
     ///
     /// Every path except a successful forward yields [`HandleOutcome::Reply`]. A
@@ -122,9 +122,9 @@ impl<R: Resolve> QueryHandler<R> {
 
         let ctx = self.response_context(request, transport);
 
-        // Dispatch on wire availability: Nxdomain-with-wire reuses the positive-hit
-        // path because the wire bytes already carry the correct RCODE. Only synthetic
-        // Nxdomain (no wire) and Nodata require building a response from scratch.
+        // Dispatch on wire availability: a negative entry with a wire reuses the
+        // positive-hit path because the wire bytes already carry the correct RCODE
+        // and proof. Only entries without a wire need a response built from scratch.
         match cache_hit {
             LookupResult::RawWire {
                 wire,
@@ -149,6 +149,12 @@ impl<R: Resolve> QueryHandler<R> {
                 validation_state,
                 elapsed_secs,
                 ..
+            }
+            | LookupResult::Nodata {
+                wire: Some(wire),
+                validation_state,
+                elapsed_secs,
+                ..
             } => {
                 return HandleOutcome::Reply(self.serve_wire(
                     &wire,
@@ -166,7 +172,9 @@ impl<R: Resolve> QueryHandler<R> {
                 response.attach_soa_authority(soa);
                 return HandleOutcome::Reply(finalize_response(response, &ctx));
             }
-            LookupResult::Nodata { soa } => {
+            LookupResult::Nodata {
+                wire: None, soa, ..
+            } => {
                 let mut response = DnsMessage::response_to(request, self.resolver.is_some());
                 response.attach_soa_authority(soa);
                 return HandleOutcome::Reply(finalize_response(response, &ctx));
@@ -518,7 +526,12 @@ mod tests {
         let handler = make_handler();
         let msg = make_query("nodata.example.com", RecordType::AAAA);
 
-        let cache_hit = LookupResult::Nodata { soa: None };
+        let cache_hit = LookupResult::Nodata {
+            wire: None,
+            validation_state: ValidationState::Indeterminate,
+            soa: None,
+            elapsed_secs: 0,
+        };
         let response_bytes = handler
             .handle(&msg, cache_hit, Transport::Udp)
             .await

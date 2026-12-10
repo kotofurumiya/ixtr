@@ -65,9 +65,11 @@ async fn nodata_cached() {
     let query = DnsMessage::query(0x0001, "cached.nodata.test", RecordType::AAAA).to_bytes();
     helpers::udp_query(srv.udp_addr, &query).await;
 
-    assert_eq!(
-        srv.store.lookup("cached.nodata.test", RecordType::AAAA),
-        LookupResult::Nodata { soa: None },
+    assert!(
+        matches!(
+            srv.store.lookup("cached.nodata.test", RecordType::AAAA),
+            LookupResult::Nodata { wire: Some(_), .. }
+        ),
         "NODATA must be cached as a type-level negative entry after the first query"
     );
 }

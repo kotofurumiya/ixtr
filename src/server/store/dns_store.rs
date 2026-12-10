@@ -34,7 +34,9 @@ pub enum CacheUpdate {
     Nodata {
         qname: String,
         qtype: RecordType,
+        wire: Option<Arc<RawDnsWire>>,
         ttl_secs: Option<u32>,
+        state: ValidationState,
     },
     /// Removes a typed entry outright, independent of any TTL. Use this when a
     /// record's absence is a known fact (e.g. a service deregistering), as opposed
@@ -46,7 +48,8 @@ pub enum CacheUpdate {
 ///
 /// Positive responses are stored verbatim as raw wire bytes, eliminating any
 /// serialisation cost on cache hits. Negative entries (NXDOMAIN and NODATA)
-/// are stored as status markers with an associated TTL.
+/// keep the upstream wire, when there is one, so cache hits still carry their
+/// denial-of-existence proof and validation state.
 ///
 /// Implementors must be `Send + Sync` for sharing via `Arc` across server threads.
 pub trait DnsStore: Send + Sync + 'static {
@@ -270,9 +273,12 @@ impl<C: Clock + Send + Sync + 'static> DnsStore for DnsStoreMemory<C> {
             CacheUpdate::Nodata {
                 qname,
                 qtype,
+                wire,
                 ttl_secs,
+                state,
             } => {
-                self.inner.store_nodata(&qname, qtype, ttl_secs);
+                self.inner
+                    .store_nodata(&qname, qtype, ttl_secs, wire, state);
             }
             CacheUpdate::Remove { qname, qtype } => {
                 self.inner.remove(&qname, qtype);
@@ -418,12 +424,45 @@ mod tests {
     }
 
     #[test]
+    fn nodata_keeps_its_wire_and_validation_state() {
+        // A validated NODATA must still carry its proof and AD verdict when served
+        // from the cache.
+        let store = make_store();
+        let wire = Arc::new(RawDnsWire::from(DnsMessage {
+            header: DnsHeader::new(),
+            questions: vec![],
+            answers: vec![],
+            authority: vec![],
+            additional: vec![],
+        }));
+        store.update(CacheUpdate::Nodata {
+            qname: "example.com".to_string(),
+            qtype: RecordType::AAAA,
+            wire: Some(Arc::clone(&wire)),
+            ttl_secs: Some(60),
+            state: ValidationState::Secure,
+        });
+        let LookupResult::Nodata {
+            wire: Some(cached),
+            validation_state,
+            ..
+        } = store.lookup("example.com", RecordType::AAAA)
+        else {
+            panic!("expected a NODATA hit with its wire");
+        };
+        assert!(Arc::ptr_eq(&cached, &wire));
+        assert_eq!(validation_state, ValidationState::Secure);
+    }
+
+    #[test]
     fn nodata_hit_for_specific_type() {
         let store = make_store();
         store.update(CacheUpdate::Nodata {
             qname: "example.com".to_string(),
             qtype: RecordType::AAAA,
+            wire: None,
             ttl_secs: Some(60),
+            state: ValidationState::Indeterminate,
         });
         assert!(matches!(
             store.lookup("example.com", RecordType::AAAA),
