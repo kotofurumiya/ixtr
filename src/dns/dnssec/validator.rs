@@ -1,9 +1,16 @@
+mod delegation;
+mod zone_keys;
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::dns::dns_message::{DnsResourceRecord, Domain, RecordType};
+use crate::dns::dns_message::{DnsMessage, Domain, RecordType};
 
-use super::chain::DnssecChainData;
+use super::Algorithm;
+use super::chain::{DnssecChainData, cut_candidates};
+use super::ds::{DigestType, verify_ds};
 use super::trust_anchor::TrustAnchor;
+use delegation::Delegation;
+use zone_keys::ZoneKeys;
 
 /// The DNSSEC validation state of a cached DNS response (RFC 4035 §4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,6 +31,12 @@ pub enum ValidationState {
 /// Receives pre-fetched DNSKEY/DS records via [`DnssecChainData`]; performs only
 /// cryptographic verification with no network I/O.
 pub trait DnssecValidator: Send + Sync + 'static {
+    /// Whether [`validate`](Self::validate) reads its `chain_data` argument.
+    ///
+    /// Fetching the chain costs upstream queries, so servers skip it for
+    /// validators that would ignore the result.
+    const USES_CHAIN_DATA: bool = true;
+
     fn validate(
         &self,
         qname: &str,
@@ -40,6 +53,8 @@ pub trait DnssecValidator: Send + Sync + 'static {
 pub struct NoopDnssecValidator;
 
 impl DnssecValidator for NoopDnssecValidator {
+    const USES_CHAIN_DATA: bool = false;
+
     fn validate(&self, _: &str, _: RecordType, _: &[u8], _: &DnssecChainData) -> ValidationState {
         ValidationState::Indeterminate
     }
@@ -58,244 +73,122 @@ impl StandardDnssecValidator {
         Self { trust_anchors }
     }
 
-    fn validate_response(
-        &self,
-        qtype: RecordType,
-        response_wire: &[u8],
-        chain_data: &DnssecChainData,
-    ) -> ValidationState {
-        let Ok(msg) = crate::dns::dns_message::DnsMessage::from_bytes(response_wire) else {
-            return ValidationState::Indeterminate;
-        };
-
-        let rrsig_records: Vec<_> = msg
-            .answers
-            .iter()
-            .filter(|rr| rr.record_type == RecordType::RRSIG)
-            .collect();
-
-        if rrsig_records.is_empty() {
-            return ValidationState::Indeterminate;
-        }
-
-        // Return Secure on the first successfully verified RRSIG.
-        for rrsig_rr in &rrsig_records {
-            match self.verify_rrsig(qtype, rrsig_rr, &msg, chain_data) {
-                ValidationState::Secure => return ValidationState::Secure,
-                ValidationState::Bogus => continue,
-                other => return other,
-            }
-        }
-
-        ValidationState::Bogus
-    }
-
-    /// Verifies a single RRSIG using pre-fetched DNSKEY records from `chain_data`.
-    fn verify_rrsig(
-        &self,
-        qtype: RecordType,
-        rrsig_rr: &DnsResourceRecord,
-        msg: &crate::dns::dns_message::DnsMessage,
-        chain_data: &DnssecChainData,
-    ) -> ValidationState {
-        let Ok(rrsig) = super::rrsig::RrsigData::from_bytes(&rrsig_rr.rdata) else {
-            return ValidationState::Bogus;
-        };
-
-        if rrsig.type_covered != qtype.to_u16() {
-            return ValidationState::Indeterminate;
-        }
-
-        let Some(signer_name) = Domain::from_uncompressed_wire(rrsig.signer_name) else {
-            return ValidationState::Bogus;
-        };
-
-        // Look up the DNSKEY response for the signer zone.
-        let Some(dnskey_wire) = chain_data.dnskey_wires.get(&signer_name) else {
-            return ValidationState::Indeterminate;
-        };
-
-        let Ok(dnskey_msg) = crate::dns::dns_message::DnsMessage::from_bytes(dnskey_wire) else {
-            return ValidationState::Bogus;
-        };
-        let dnskey_rdata = dnskey_msg.answers.iter().find(|rr| {
-            rr.record_type == RecordType::DNSKEY
-                && crate::dns::dnssec::DnskeyRdata::from_bytes(&rr.rdata)
-                    .map(|k| k.key_tag(&rr.rdata) == rrsig.key_tag)
-                    .unwrap_or(false)
-        });
-        let Some(dnskey_rr) = dnskey_rdata else {
-            return ValidationState::Indeterminate;
-        };
-
-        let mut rrset: Vec<_> = msg
-            .answers
-            .iter()
-            .filter(|rr| rr.record_type == qtype)
-            .collect();
-        rrset.sort_by(|a, b| a.rdata.cmp(&b.rdata));
-
-        let canonical: Vec<Vec<u8>> = rrset
-            .iter()
-            .map(|rr| encode_rr_canonical(rr, rrsig.original_ttl))
-            .collect();
-
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as u32)
-            .unwrap_or(0);
-
-        if super::verify_rrsig(&rrsig, &dnskey_rr.rdata, &canonical, now_unix).is_err() {
-            return ValidationState::Bogus;
-        }
-
-        // The key that signs an ordinary RRset (the ZSK) is a member of `signer_name`'s
-        // DNSKEY RRset; its trustworthiness comes from that RRset as a whole being
-        // endorsed by a KSK the parent (or a trust anchor) vouches for, not from this
-        // key's own bytes matching anything directly.
-        self.verify_zone_is_trusted(&signer_name, &dnskey_msg, chain_data)
-    }
-
-    /// Establishes that `zone`'s DNSKEY RRset, as fetched into `dnskey_msg`, is trustworthy.
+    /// Validates the `qtype` RRset at `qname` in `response` as of Unix time `now`.
     ///
-    /// A zone's RRsets are signed by its ZSK, but the parent's DS record (or, at the
-    /// root, the trust anchor) only ever names the KSK. Trust reaches the ZSK
-    /// transitively: some KSK in this RRset must both match the parent's DS (RFC 4035
-    /// §5.2) and have actually signed this exact RRset (RFC 4035 §5.3.3), which is what
-    /// vouches for every other key in it, including the ZSK used by the caller.
-    fn verify_zone_is_trusted(
+    /// Trust starts at the root keys and moves down one name at a time, following
+    /// the DS answers for every ancestor of `qname` (RFC 4035 §5). The walk stops
+    /// as soon as a signed proof shows an unsigned delegation. Otherwise it ends at
+    /// the zone that serves `qname`, whose keys must have signed the answer.
+    fn validate_at(
         &self,
-        zone: &str,
-        dnskey_msg: &crate::dns::dns_message::DnsMessage,
+        qname: &str,
+        qtype: RecordType,
+        response: &DnsMessage,
         chain_data: &DnssecChainData,
+        now: u32,
     ) -> ValidationState {
-        let dnskeys: Vec<_> = dnskey_msg
-            .answers
-            .iter()
-            .filter(|rr| rr.record_type == RecordType::DNSKEY)
-            .collect();
-
-        // A trust anchor's bytes are the out-of-band root of trust (RFC 4033 §2) and
-        // need no further proof; this is also what makes the root's pre-seeded,
-        // deliberately unsigned synthetic DNSKEY response (see `trust_anchor.rs`) valid.
-        if dnskeys
-            .iter()
-            .any(|rr| self.matches_trust_anchor(zone, &rr.rdata))
-        {
-            return ValidationState::Secure;
-        }
-
-        let Some(parent) = Domain::new(zone).parent_zone() else {
-            return ValidationState::Bogus;
-        };
-        let Some(ds_wire) = chain_data.ds_wires.get(zone) else {
+        let Some(root_response) = chain_data.dnskey_wires.get(".") else {
             return ValidationState::Indeterminate;
         };
-        let Ok(ds_msg) = crate::dns::dns_message::DnsMessage::from_bytes(ds_wire) else {
+        let Ok(root_response) = DnsMessage::from_bytes(root_response) else {
             return ValidationState::Bogus;
         };
-
-        let Some(dnskey_rrsig_rr) = dnskey_msg.answers.iter().find(|rr| {
-            rr.record_type == RecordType::RRSIG
-                && super::rrsig::RrsigData::from_bytes(&rr.rdata)
-                    .map(|r| r.type_covered == RecordType::DNSKEY.to_u16())
-                    .unwrap_or(false)
+        let Some(mut keys) = ZoneKeys::authenticate(".", &root_response, now, |key| {
+            self.matches_trust_anchor(".", key)
         }) else {
-            return ValidationState::Indeterminate;
-        };
-        let Ok(rrsig) = super::rrsig::RrsigData::from_bytes(&dnskey_rrsig_rr.rdata) else {
             return ValidationState::Bogus;
         };
 
-        let owner_wire = Domain::new(zone).to_canonical_wire();
-        let mut rrset = dnskeys.clone();
-        rrset.sort_by(|a, b| a.rdata.cmp(&b.rdata));
-        let canonical: Vec<Vec<u8>> = rrset
-            .iter()
-            .map(|rr| encode_rr_canonical(rr, rrsig.original_ttl))
-            .collect();
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as u32)
-            .unwrap_or(0);
-
-        for candidate in &dnskeys {
-            let Ok(candidate_key) = crate::dns::dnssec::DnskeyRdata::from_bytes(&candidate.rdata)
-            else {
-                continue;
-            };
-            if candidate_key.key_tag(&candidate.rdata) != rrsig.key_tag {
-                continue;
-            }
-            let ds_verified = ds_msg.answers.iter().any(|rr| {
-                crate::dns::dnssec::verify_ds(&owner_wire, &candidate.rdata, &rr.rdata).is_ok()
-            });
-            if !ds_verified {
-                continue;
-            }
-            if super::verify_rrsig(&rrsig, &candidate.rdata, &canonical, now_unix).is_err() {
-                continue;
-            }
-
-            let Some(parent_dnskey_wire) = chain_data.dnskey_wires.get(&parent) else {
+        for name in cut_candidates(qname, qtype) {
+            let Some(ds_response) = chain_data.ds_wires.get(&name) else {
                 return ValidationState::Indeterminate;
             };
-            let Ok(parent_msg) =
-                crate::dns::dns_message::DnsMessage::from_bytes(parent_dnskey_wire)
-            else {
+            let Ok(ds_response) = DnsMessage::from_bytes(ds_response) else {
                 return ValidationState::Bogus;
             };
-            return self.verify_zone_is_trusted(&parent, &parent_msg, chain_data);
+            match Delegation::from_ds_response(&name, &ds_response, &keys, now) {
+                Delegation::NoCut => {}
+                Delegation::Unsigned => return ValidationState::Insecure,
+                Delegation::Unknown => return ValidationState::Indeterminate,
+                Delegation::Unproven => return ValidationState::Bogus,
+                Delegation::Signed(ds_rdata) => {
+                    // RFC 4035 §5.2: a DS RRset this validator cannot use at all
+                    // leaves the child unverifiable, which is treated as unsigned.
+                    let usable: Vec<_> = ds_rdata.iter().filter(|ds| is_usable_ds(ds)).collect();
+                    if usable.is_empty() {
+                        return ValidationState::Insecure;
+                    }
+                    let Some(dnskey_response) = chain_data.dnskey_wires.get(&name) else {
+                        return ValidationState::Indeterminate;
+                    };
+                    let Ok(dnskey_response) = DnsMessage::from_bytes(dnskey_response) else {
+                        return ValidationState::Bogus;
+                    };
+                    let owner = Domain::new(&name).to_canonical_wire();
+                    let child = ZoneKeys::authenticate(&name, &dnskey_response, now, |key| {
+                        usable.iter().any(|ds| verify_ds(&owner, key, ds).is_ok())
+                    });
+                    let Some(child) = child else {
+                        return ValidationState::Bogus;
+                    };
+                    keys = child;
+                }
+            }
         }
 
-        ValidationState::Bogus
+        let owner = Domain::new(qname).to_canonical_wire();
+        let has_answer = response
+            .answers
+            .iter()
+            .any(|rr| rr.record_type == qtype && rr.name.to_canonical_wire() == owner);
+        // Negative answers and CNAME chains need denial-of-existence and per-target
+        // validation, which this validator does not perform; it makes no claim
+        // about them.
+        if !has_answer {
+            return ValidationState::Indeterminate;
+        }
+        if keys.verify_rrset(&response.answers, &owner, qtype, now) {
+            ValidationState::Secure
+        } else {
+            ValidationState::Bogus
+        }
     }
 
     fn matches_trust_anchor(&self, zone: &str, dnskey_rdata: &[u8]) -> bool {
-        let zone_lower = zone.to_lowercase();
         self.trust_anchors
             .iter()
-            .any(|a| a.zone == zone_lower.as_str() && a.dnskey_rdata == dnskey_rdata)
+            .any(|a| a.zone.eq_ignore_ascii_case(zone) && a.dnskey_rdata == dnskey_rdata)
     }
+}
+
+/// Whether this validator implements both the key algorithm and the digest type
+/// of a DS record (RFC 4035 §5.2).
+fn is_usable_ds(ds_rdata: &[u8]) -> bool {
+    ds_rdata.len() > 4
+        && Algorithm::try_from(ds_rdata[2]).is_ok()
+        && DigestType::try_from(ds_rdata[3]).is_ok()
 }
 
 impl DnssecValidator for StandardDnssecValidator {
     fn validate(
         &self,
-        _qname: &str,
+        qname: &str,
         qtype: RecordType,
         response_wire: &[u8],
         chain_data: &DnssecChainData,
     ) -> ValidationState {
-        self.validate_response(qtype, response_wire, chain_data)
+        let Ok(response) = DnsMessage::from_bytes(response_wire) else {
+            return ValidationState::Indeterminate;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        self.validate_at(qname, qtype, &response, chain_data, now)
     }
-}
-
-/// Encodes a single RR in canonical wire format with the given TTL override.
-fn encode_rr_canonical(rr: &DnsResourceRecord, ttl_override: u32) -> Vec<u8> {
-    let owner = rr.name.to_canonical_wire();
-    let mut out = Vec::new();
-    out.extend_from_slice(&owner);
-    out.extend_from_slice(&rr.record_type.to_u16().to_be_bytes());
-    out.extend_from_slice(&rr.record_class.to_bytes());
-    out.extend_from_slice(&ttl_override.to_be_bytes());
-    out.extend_from_slice(&(rr.rdata.len() as u16).to_be_bytes());
-    out.extend_from_slice(&rr.rdata);
-    out
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validation_state_default_is_indeterminate() {
-        assert_eq!(ValidationState::default(), ValidationState::Indeterminate);
-    }
-
-    #[test]
-    fn noop_validator_is_send_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<NoopDnssecValidator>();
-    }
-}
+mod test_zone;
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,253 @@
+//! Signed zones built at test time with real ECDSA P-256 keys, so validator tests
+//! run the production signature checks against data they fully control instead
+//! of depending on captures of public zones.
+
+use ring::rand::SystemRandom;
+use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+
+use crate::dns::dns_message::{
+    DnsHeader, DnsMessage, DnsResourceRecord, Domain, RecordClass, RecordType, ResponseCode,
+};
+use crate::dns::dnssec::nsec3::nsec3_hash;
+use crate::dns::dnssec::trust_anchor::TrustAnchor;
+use crate::dns::dnssec::{Algorithm, DnskeyRdata, RrsigData};
+
+use super::zone_keys::encode_rr_canonical;
+
+/// Signature inception used for every RRSIG a [`TestZone`] makes.
+pub(super) const INCEPTION: u32 = 1_000_000;
+/// Signature expiration used for every RRSIG a [`TestZone`] makes.
+pub(super) const EXPIRATION: u32 = 2_000_000;
+/// A validation time inside every signature's validity window.
+pub(super) const NOW: u32 = 1_500_000;
+
+/// TTL for every record the fixtures build.
+const TTL: u32 = 300;
+
+/// A zone with a single key that has both the Zone Key and SEP flags, which
+/// signs the DNSKEY RRset and the zone's data alike.
+pub(super) struct TestZone {
+    name: Domain,
+    key: EcdsaKeyPair,
+    dnskey_rdata: Vec<u8>,
+}
+
+impl TestZone {
+    pub(super) fn new(name: &str) -> Self {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .expect("key generation must succeed");
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .expect("generated key must parse");
+
+        // RFC 6605 §4: a P-256 DNSKEY carries the uncompressed point without
+        // its leading 0x04 tag.
+        let mut dnskey_rdata = vec![0x01, 0x01, 3, Algorithm::EcdsaP256Sha256 as u8];
+        dnskey_rdata.extend_from_slice(&key.public_key().as_ref()[1..]);
+
+        Self {
+            name: Domain::new(name),
+            key,
+            dnskey_rdata,
+        }
+    }
+
+    pub(super) fn dnskey(&self) -> DnsResourceRecord {
+        self.record(&self.name, RecordType::DNSKEY, self.dnskey_rdata.clone())
+    }
+
+    /// Returns the DS record a parent publishes for this zone (SHA-256 digest).
+    pub(super) fn ds(&self) -> DnsResourceRecord {
+        self.record(
+            &self.name,
+            RecordType::DS,
+            self.ds_rdata(Algorithm::EcdsaP256Sha256 as u8),
+        )
+    }
+
+    /// Returns DS rdata for this zone's key that claims `algorithm`, which lets a
+    /// test build a DS RRset whose algorithm the validator does not implement.
+    pub(super) fn ds_rdata(&self, algorithm: u8) -> Vec<u8> {
+        let owner = self.name.to_canonical_wire();
+        let mut digest_input = owner;
+        digest_input.extend_from_slice(&self.dnskey_rdata);
+        let digest = ring::digest::digest(&ring::digest::SHA256, &digest_input);
+
+        let mut rdata = self.key_tag().to_be_bytes().to_vec();
+        rdata.push(algorithm);
+        rdata.push(2); // Digest type SHA-256
+        rdata.extend_from_slice(digest.as_ref());
+        rdata
+    }
+
+    pub(super) fn trust_anchor(&self) -> TrustAnchor {
+        TrustAnchor {
+            zone: ".",
+            key_tag: self.key_tag(),
+            algorithm: Algorithm::EcdsaP256Sha256,
+            dnskey_rdata: self.dnskey_rdata.clone(),
+        }
+    }
+
+    /// Returns `rrset` followed by this zone's RRSIG over it.
+    ///
+    /// All records must share one owner, type and TTL.
+    pub(super) fn signed(&self, rrset: Vec<DnsResourceRecord>) -> Vec<DnsResourceRecord> {
+        let rrsig = self.sign(&rrset);
+        rrset.into_iter().chain([rrsig]).collect()
+    }
+
+    /// Builds this zone's NSEC record at `owner`, signed, proving that `owner`
+    /// holds exactly `types` and that no name sorts between it and `next`.
+    pub(super) fn nsec(
+        &self,
+        owner: &str,
+        next: &str,
+        types: &[RecordType],
+    ) -> Vec<DnsResourceRecord> {
+        let mut rdata = Domain::new(next).to_canonical_wire();
+        rdata.extend_from_slice(&type_bitmap(types));
+        self.signed(vec![self.record(
+            &Domain::new(owner),
+            RecordType::NSEC,
+            rdata,
+        )])
+    }
+
+    /// Builds this zone's NSEC3 record (SHA-1, no salt, no extra iterations),
+    /// signed, for the hash range from `owner_hash` to `next_hash`.
+    pub(super) fn nsec3(
+        &self,
+        owner_hash: &[u8],
+        next_hash: &[u8],
+        opt_out: bool,
+        types: &[RecordType],
+    ) -> Vec<DnsResourceRecord> {
+        let mut rdata = vec![1, u8::from(opt_out), 0, 0, 0, next_hash.len() as u8];
+        rdata.extend_from_slice(next_hash);
+        rdata.extend_from_slice(&type_bitmap(types));
+        let owner = Domain::new(format!("{}.{}", base32hex(owner_hash), self.name));
+        self.signed(vec![self.record(&owner, RecordType::NSEC3, rdata)])
+    }
+
+    fn sign(&self, rrset: &[DnsResourceRecord]) -> DnsResourceRecord {
+        let first = &rrset[0];
+        let owner = first.name.to_canonical_wire();
+
+        let mut rdata = first.record_type.to_u16().to_be_bytes().to_vec();
+        rdata.push(Algorithm::EcdsaP256Sha256 as u8);
+        rdata.push(label_count(&owner));
+        rdata.extend_from_slice(&first.ttl.to_be_bytes());
+        rdata.extend_from_slice(&EXPIRATION.to_be_bytes());
+        rdata.extend_from_slice(&INCEPTION.to_be_bytes());
+        rdata.extend_from_slice(&self.key_tag().to_be_bytes());
+        rdata.extend_from_slice(&self.name.to_canonical_wire());
+
+        let mut sorted: Vec<&DnsResourceRecord> = rrset.iter().collect();
+        sorted.sort_by(|a, b| a.rdata.cmp(&b.rdata));
+        let canonical: Vec<Vec<u8>> = sorted
+            .iter()
+            .map(|rr| encode_rr_canonical(rr, first.ttl))
+            .collect();
+        let base = RrsigData::from_bytes(&rdata)
+            .expect("RRSIG header must parse")
+            .build_signature_base(&self.dnskey_rdata, &canonical);
+        let signature = self
+            .key
+            .sign(&SystemRandom::new(), &base)
+            .expect("signing must succeed");
+        rdata.extend_from_slice(signature.as_ref());
+
+        self.record(&first.name, RecordType::RRSIG, rdata)
+    }
+
+    fn record(&self, owner: &Domain, rtype: RecordType, rdata: Vec<u8>) -> DnsResourceRecord {
+        DnsResourceRecord::new(owner.clone(), rtype, RecordClass::IN, TTL, rdata)
+    }
+
+    fn key_tag(&self) -> u16 {
+        DnskeyRdata::from_bytes(&self.dnskey_rdata)
+            .expect("DNSKEY rdata must parse")
+            .key_tag(&self.dnskey_rdata)
+    }
+}
+
+/// Builds an unsigned record, for data a test expects the validator to reject.
+pub(super) fn unsigned(owner: &str, rtype: RecordType, rdata: Vec<u8>) -> DnsResourceRecord {
+    DnsResourceRecord::new(Domain::new(owner), rtype, RecordClass::IN, TTL, rdata)
+}
+
+/// Encodes a response with the given rcode and sections.
+pub(super) fn response(
+    rcode: ResponseCode,
+    answers: Vec<DnsResourceRecord>,
+    authority: Vec<DnsResourceRecord>,
+) -> Vec<u8> {
+    let mut header = DnsHeader::new();
+    header.query_response = true;
+    header.response_code = rcode;
+    header.answer_count = answers.len() as u16;
+    header.authority_count = authority.len() as u16;
+    DnsMessage {
+        header,
+        questions: vec![],
+        answers,
+        authority,
+        additional: vec![],
+    }
+    .to_bytes()
+}
+
+/// NSEC3 hash of `name` with the parameters [`TestZone::nsec3`] uses.
+pub(super) fn hashed(name: &str) -> Vec<u8> {
+    nsec3_hash(1, 0, &[], &Domain::new(name).to_canonical_wire()).expect("SHA-1 is supported")
+}
+
+/// Encodes an RFC 4034 §4.1.2 type bitmap; every type must be below 256.
+fn type_bitmap(types: &[RecordType]) -> Vec<u8> {
+    let codes: Vec<u16> = types.iter().map(|t| t.to_u16()).collect();
+    let Some(&max) = codes.iter().max() else {
+        return Vec::new();
+    };
+    let mut bits = vec![0u8; usize::from(max / 8) + 1];
+    for code in codes {
+        bits[usize::from(code / 8)] |= 0x80 >> (code % 8);
+    }
+    let mut bitmap = vec![0, bits.len() as u8];
+    bitmap.extend_from_slice(&bits);
+    bitmap
+}
+
+fn label_count(name_wire: &[u8]) -> u8 {
+    let mut count = 0;
+    let mut pos = 0;
+    while let Some(&len) = name_wire.get(pos)
+        && len != 0
+    {
+        count += 1;
+        pos += usize::from(len) + 1;
+    }
+    count
+}
+
+/// RFC 4648 §7 base32hex without padding, as NSEC3 owner labels use it.
+fn base32hex(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
+    let mut out = String::new();
+    let mut buffer = 0u32;
+    let mut bits = 0;
+    for &byte in bytes {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(char::from(ALPHABET[((buffer >> bits) & 0x1f) as usize]));
+        }
+    }
+    if bits > 0 {
+        out.push(char::from(
+            ALPHABET[((buffer << (5 - bits)) & 0x1f) as usize],
+        ));
+    }
+    out
+}

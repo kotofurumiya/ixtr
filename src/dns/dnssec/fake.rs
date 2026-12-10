@@ -27,6 +27,9 @@ impl FakeDnssecValidator {
 }
 
 impl DnssecValidator for FakeDnssecValidator {
+    // The verdict is fixed, so fetching the chain would only add upstream queries.
+    const USES_CHAIN_DATA: bool = false;
+
     fn validate(&self, _: &str, _: RecordType, _: &[u8], _: &DnssecChainData) -> ValidationState {
         self.state
     }

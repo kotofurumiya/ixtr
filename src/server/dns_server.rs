@@ -278,12 +278,16 @@ impl<C: Clock> IxtrServer<C> {
     ) -> Self {
         let tcp_keepalive_100ms =
             (opts.config.tcp_read_timeout.as_millis() / 100).min(u16::MAX as u128) as u16;
-        // Build traverser before resolver is moved into handler.
+        // Build traverser before resolver is moved into handler. A validator that
+        // ignores the chain gets none, so it costs no upstream queries. The chain
+        // store is kept apart from the response cache because its entries are
+        // not validated answers.
         let traverser = opts
             .typed
             .resolver
             .as_ref()
-            .map(|r| DnssecTraverser::new(Arc::clone(r), Arc::clone(&opts.typed.store)));
+            .filter(|_| V::USES_CHAIN_DATA)
+            .map(|r| DnssecTraverser::new(Arc::clone(r), Arc::new(DnsStoreMemory::new())));
         let mut handler =
             QueryHandler::new(opts.typed.resolver, Arc::clone(&opts.config.ctx.logger))
                 .with_tcp_keepalive_100ms(tcp_keepalive_100ms)

@@ -3,10 +3,6 @@ use std::sync::LazyLock;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
-use crate::dns::dns_message::{
-    DnsHeader, DnsMessage, DnsResourceRecord, Domain, RecordClass, RecordType,
-};
-
 use super::Algorithm;
 
 /// A statically-configured DNSSEC trust anchor.
@@ -54,49 +50,6 @@ pub fn root_trust_anchors() -> &'static [TrustAnchor] {
     &*ROOT_TRUST_ANCHORS
 }
 
-/// Builds a synthetic root DNSKEY response wire from the built-in trust anchors.
-///
-/// Pre-seeded into the store at startup so the chain walk for the first client
-/// query does not need a round trip to fetch the root DNSKEY. Root-zone keys are
-/// authenticated by comparing their raw rdata directly against the trust anchors,
-/// so this synthetic, unsigned response is exactly as trustworthy as the real
-/// upstream one for that comparison. Once its TTL expires, the normal upstream
-/// fetch path takes over and refreshes the entry.
-pub fn root_dnskey_response_wire() -> Vec<u8> {
-    let name = Domain::new(".");
-    let answers = ROOT_TRUST_ANCHORS
-        .iter()
-        .map(|a| {
-            DnsResourceRecord::new(
-                name.clone(),
-                RecordType::DNSKEY,
-                RecordClass::IN,
-                ROOT_DNSKEY_SEED_TTL_SECS,
-                a.dnskey_rdata.to_vec(),
-            )
-        })
-        .collect::<Vec<_>>();
-
-    let mut header = DnsHeader::new();
-    header.query_response = true;
-    header.answer_count = answers.len() as u16;
-
-    DnsMessage {
-        header,
-        questions: vec![],
-        answers,
-        authority: vec![],
-        additional: vec![],
-    }
-    .to_bytes()
-}
-
-/// TTL for the pre-seeded root DNSKEY entry: long enough to skip the round trip
-/// for every query during a typical process lifetime, short enough that a restart
-/// eventually re-fetches the real upstream response rather than relying on this
-/// synthetic one forever.
-pub const ROOT_DNSKEY_SEED_TTL_SECS: u32 = 3600;
-
 static ROOT_TRUST_ANCHORS: LazyLock<[TrustAnchor; 2]> = LazyLock::new(|| {
     [
         TrustAnchor {
@@ -120,14 +73,14 @@ static ROOT_TRUST_ANCHORS: LazyLock<[TrustAnchor; 2]> = LazyLock::new(|| {
 ///
 /// Source: <https://data.iana.org/root-anchors/root-anchors.xml>
 /// Rollover background: <https://www.icann.org/resources/pages/ksk-rollover-en>
-const KSK_2017_PUBLIC_KEY_BASE64: &str = "AwEAAaz/tAm+xWvGSUvbAZBqVs1WJx7oqqEbOiFH0PANut2tZi5jN/OrF1LbOdoyPN5q4LMmy1qK+4iobz4CRgnLZogBJhKanlFR9IFp01KTVJDENRjO9oP298gxoCPYO20IGmH21/t827OjUjbzYwrewyuYUmgKMthuOnl7Y/sSiI6OzvenacFtS3uM37kuNPuMX5274jLZvC5lvXR3GnveHnRqL512ku/bjSMqpHon1kxaNtsuQQ0/gPKdNlJOcW78hX8WwY6wicT98VoZmL2GpAuk5nMXPDKkCI8j5LQAccUCYLBlawC3jVQleZu8pw8AW7uzIbqqTAq4iXTbClRVB60=";
+const KSK_2017_PUBLIC_KEY_BASE64: &str = "AwEAAaz/tAm8yTn4Mfeh5eyI96WSVexTBAvkMgJzkKTOiW1vkIbzxeF3+/4RgWOq7HrxRixHlFlExOLAJr5emLvN7SWXgnLh4+B5xQlNVz8Og8kvArMtNROxVQuCaSnIDdD5LKyWbRd2n9WGe2R8PzgCmr3EgVLrjyBxWezF0jLHwVN8efS3rCj/EWgvIWgb9tarpVUDK/b58Da+sqqls3eNbuv7pr+eoZG+SrDK6nWeL3c6H5Apxz7LjVc1uTIdsIXxuOLYA4/ilBmSVIzuDWfdRUfhHdY6+cn8HFRm+2hM8AnXGXws9555KrUB5qihylGa8subX2Nn6UwNR1AkUTV74bU=";
 
 /// KSK-2024 public key (key tag 38696, RSASHA256, 2048-bit RSA), the successor
 /// root key published by IANA for the 2024 rollover, in the same base64 form.
 ///
 /// Source: <https://data.iana.org/root-anchors/root-anchors.xml>
 /// Rollover background: <https://www.icann.org/resources/pages/ksk-rollover-en>
-const KSK_2024_PUBLIC_KEY_BASE64: &str = "AwEAAewI3jhRJFU+UCC/aRUTTWl/+35g+U1VN0TdWoZbBuUc2KoIf7m0qtPKk4v9yI7hkoBobZBk1yIf7ER652f+DdtIi7qaz8P9qrnsXS6cIAV6yjhAWabNiKGqoHAYB+H61wvaf85kOAECPEP0JPc8eZbeZuxIGgMiG+p462GftMKG3fKPMxJV/Wd84SpbvA4N+y9OjZZPc5AdGuwpmnsQ5iLHFSgctHBbQERfFeJ5SNmhySIoA1AbVITrg6cUglC+6wBpE15qIhpA1YWncTra7hATAkTrcEVnub1J9cpgRd2+W19Y8R8Z49eMIHOuNUu8/V0soSVx6XU0Cn1cH77YKXs=";
+const KSK_2024_PUBLIC_KEY_BASE64: &str = "AwEAAa96jeuknZlaeSrvyAJj6ZHv28hhOKkx3rLGXVaC6rXTsDc449/cidltpkyGwCJNnOAlFNKF2jBosZBU5eeHspaQWOmOElZsjICMQMC3aeHbGiShvZsx4wMYSjH8e7Vrhbu6irwCzVBApESjbUdpWWmEnhathWu1jo+siFUiRAAxm9qyJNg/wOZqqzL/dL/q8PkcRU5oUKEpUge71M3ej2/7CPqpdVwuMoTvoB+ZOT4YeGyxMvHmbrxlFzGOHOijtzN+u1TQNatX2XBuzZNQ1K+s2CXkPIZo7s6JgZyvaBevYtxPvYLw4z9mR7K2vaF18UYH9Z9GNUUeayffKC73PYc=";
 
 #[cfg(test)]
 mod tests {
@@ -149,27 +102,40 @@ mod tests {
     }
 
     #[test]
-    fn root_dnskey_response_wire_contains_every_trust_anchor_rdata() {
-        let msg = DnsMessage::from_bytes(&root_dnskey_response_wire())
-            .expect("must produce a parseable DNS message");
+    fn root_anchors_match_iana_published_digests() {
+        // SHA-256 DS digests from https://data.iana.org/root-anchors/root-anchors.xml,
+        // checked independently of the public keys so a corrupted key cannot
+        // pass by agreeing with itself.
+        let published = [
+            (
+                20326,
+                "E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D",
+            ),
+            (
+                38696,
+                "683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16",
+            ),
+        ];
+        for (key_tag, digest_hex) in published {
+            let anchor = root_trust_anchors()
+                .iter()
+                .find(|a| a.key_tag == key_tag)
+                .expect("every published anchor must be compiled in");
+            let key = super::super::DnskeyRdata::from_bytes(&anchor.dnskey_rdata).unwrap();
+            assert_eq!(key.key_tag(&anchor.dnskey_rdata), key_tag);
 
-        for anchor in root_trust_anchors() {
-            assert!(
-                msg.answers
-                    .iter()
-                    .any(|rr| rr.record_type == RecordType::DNSKEY
-                        && rr.rdata == anchor.dnskey_rdata),
-                "response must carry an answer matching trust anchor key tag {}",
-                anchor.key_tag
+            let mut ds_rdata = key_tag.to_be_bytes().to_vec();
+            ds_rdata.extend_from_slice(&[anchor.algorithm as u8, 2]);
+            ds_rdata.extend(
+                (0..digest_hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&digest_hex[i..i + 2], 16).unwrap()),
             );
-        }
-    }
-
-    #[test]
-    fn root_dnskey_response_wire_owner_is_root() {
-        let msg = DnsMessage::from_bytes(&root_dnskey_response_wire()).unwrap();
-        for rr in &msg.answers {
-            assert_eq!(rr.name, Domain::new("."));
+            assert_eq!(
+                super::super::verify_ds(&[0], &anchor.dnskey_rdata, &ds_rdata),
+                Ok(()),
+                "anchor {key_tag} must hash to the IANA-published digest"
+            );
         }
     }
 }

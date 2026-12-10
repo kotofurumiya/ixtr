@@ -43,70 +43,70 @@ impl<R: Resolve, S: DnsStore> DnssecTraverser<R, S> {
         Self { resolver, store }
     }
 
-    /// Fetches all DNSKEY and DS records for the zone chain rooted at `signer_zone`.
+    /// Fetches what a validator needs to judge an answer for `qname`/`qtype`.
     ///
-    /// Walks the chain (e.g. `"example.com"` → `"com"` → `"."`) and eagerly fetches
-    /// DNSKEY and DS records at every level from the cache or upstream resolver.
-    /// Every fetch targets a distinct zone/qtype pair, so none depends on another's
-    /// result; they run concurrently to bound the added latency by the slowest
-    /// single round trip rather than their sum.
-    pub async fn fetch_chain(&self, signer_zone: &str) -> DnssecChainData {
-        let zones = zone_chain(signer_zone);
+    /// That is the root DNSKEY, the DS response for every name returned by
+    /// [`cut_candidates`], and the DNSKEY of every one of those names that turns
+    /// out to have DS records. The answer alone cannot say which zone it came
+    /// from, because an unsigned answer names no signer, so every ancestor is
+    /// asked. Each round of fetches runs concurrently, which bounds the added
+    /// latency by two round trips on a cold cache.
+    pub async fn fetch_chain(&self, qname: &str, qtype: RecordType) -> DnssecChainData {
+        let names = cut_candidates(qname, qtype);
 
-        let dnskey_futs = zones.iter().map(|zone| async move {
-            let wire = self.fetch_dnskey(zone).await?;
-            Some((zone.clone(), wire))
+        let ds_futs = names.iter().map(|name| async move {
+            let wire = self.fetch(name, RecordType::DS).await?;
+            Some((name.clone(), wire))
         });
-        // Root zone has no parent DS; skip DS fetch for ".".
-        let ds_futs = zones
-            .iter()
-            .filter(|zone| zone.as_str() != ".")
-            .map(|zone| async move {
-                let wire = self.fetch_ds(zone).await?;
-                Some((zone.clone(), wire))
-            });
-
-        let (dnskey_results, ds_results) = futures::future::join(
-            futures::future::join_all(dnskey_futs),
+        let (root_dnskey, ds_wires) = futures::future::join(
+            self.fetch(".", RecordType::DNSKEY),
             futures::future::join_all(ds_futs),
         )
         .await;
+        let ds_wires: HashMap<String, Vec<u8>> = ds_wires.into_iter().flatten().collect();
 
-        let mut data = DnssecChainData::default();
-        data.dnskey_wires
-            .extend(dnskey_results.into_iter().flatten());
-        data.ds_wires.extend(ds_results.into_iter().flatten());
-        data
+        // Only a name with DS records starts a signed child zone, so only those
+        // zones have keys worth fetching.
+        let dnskey_futs = names
+            .iter()
+            .filter(|name| {
+                ds_wires
+                    .get(name.as_str())
+                    .is_some_and(|wire| has_answer_of_type(wire, RecordType::DS))
+            })
+            .map(|name| async move {
+                let wire = self.fetch(name, RecordType::DNSKEY).await?;
+                Some((name.clone(), wire))
+            });
+        let mut dnskey_wires: HashMap<String, Vec<u8>> = futures::future::join_all(dnskey_futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        if let Some(wire) = root_dnskey {
+            dnskey_wires.insert(".".to_string(), wire);
+        }
+
+        DnssecChainData {
+            dnskey_wires,
+            ds_wires,
+        }
     }
 
-    /// Returns the raw DNSKEY response wire for `zone` from store or upstream.
-    async fn fetch_dnskey(&self, zone: &str) -> Option<Vec<u8>> {
-        if let LookupResult::RawWire { wire, .. } = self.store.lookup(zone, RecordType::DNSKEY) {
+    /// Returns the raw response wire for `name`/`qtype` from the store or upstream.
+    ///
+    /// Negative answers are kept too: a DS NODATA response carries the proof that
+    /// a delegation is unsigned, which the validator needs as much as a positive one.
+    async fn fetch(&self, name: &str, qtype: RecordType) -> Option<Vec<u8>> {
+        if let LookupResult::RawWire { wire, .. } = self.store.lookup(name, qtype) {
             return Some(wire.as_ref().as_ref().to_vec());
         }
-        let query = build_query(zone, RecordType::DNSKEY)?;
+        let query = build_query(name, qtype)?;
         let bytes = self.resolver.forward(&query).await.ok()?;
         self.store.update(CacheUpdate::Positive {
-            qname: zone.to_string(),
-            qtype: RecordType::DNSKEY,
-            ttl_secs: Some(min_answer_ttl(&bytes, RecordType::DNSKEY).unwrap_or(FALLBACK_TTL_SECS)),
-            wire: Arc::new(RawDnsWire::from_bytes(bytes.clone())),
-            state: ValidationState::Indeterminate,
-        });
-        Some(bytes)
-    }
-
-    /// Returns the raw DS response wire for `zone` from store or upstream.
-    async fn fetch_ds(&self, zone: &str) -> Option<Vec<u8>> {
-        if let LookupResult::RawWire { wire, .. } = self.store.lookup(zone, RecordType::DS) {
-            return Some(wire.as_ref().as_ref().to_vec());
-        }
-        let query = build_query(zone, RecordType::DS)?;
-        let bytes = self.resolver.forward(&query).await.ok()?;
-        self.store.update(CacheUpdate::Positive {
-            qname: zone.to_string(),
-            qtype: RecordType::DS,
-            ttl_secs: Some(min_answer_ttl(&bytes, RecordType::DS).unwrap_or(FALLBACK_TTL_SECS)),
+            qname: name.to_string(),
+            qtype,
+            ttl_secs: Some(cache_ttl(&bytes, qtype).unwrap_or(FALLBACK_TTL_SECS)),
             wire: Arc::new(RawDnsWire::from_bytes(bytes.clone())),
             state: ValidationState::Indeterminate,
         });
@@ -117,52 +117,63 @@ impl<R: Resolve, S: DnsStore> DnssecTraverser<R, S> {
 /// TTL used when the upstream response's own TTL cannot be parsed.
 const FALLBACK_TTL_SECS: u32 = 3600;
 
-/// Returns the minimum TTL (RFC 2181 §5.2) among answer records of `qtype` in `wire`.
+/// Returns how long `wire`, an answer to a `qtype` query, may be cached.
 ///
-/// Caching by the shortest TTL in the set keeps the entry no longer valid than any
-/// record it authoritatively covers, matching how DNS caches size an RRset's lifetime.
-fn min_answer_ttl(wire: &[u8], qtype: RecordType) -> Option<u32> {
+/// A positive answer lives as long as its shortest `qtype` record (RFC 2181
+/// §5.2). A negative answer lives as long as the SOA in its authority section
+/// allows (RFC 2308 §5), which is the lesser of the SOA's own TTL and its
+/// MINIMUM field.
+fn cache_ttl(wire: &[u8], qtype: RecordType) -> Option<u32> {
     let msg = crate::dns::dns_message::DnsMessage::from_bytes(wire).ok()?;
-    msg.answers
+    let positive = msg
+        .answers
         .iter()
         .filter(|rr| rr.record_type == qtype)
         .map(|rr| rr.ttl)
-        .min()
+        .min();
+    positive.or_else(|| {
+        let soa = msg
+            .authority
+            .iter()
+            .find(|rr| rr.record_type == RecordType::SOA)?;
+        // MINIMUM is the last fixed-size field of SOA rdata (RFC 1035 §3.3.13).
+        let minimum = soa
+            .rdata
+            .last_chunk::<4>()
+            .map(|b| u32::from_be_bytes(*b))?;
+        Some(soa.ttl.min(minimum))
+    })
 }
 
-/// Extracts the signer zone name from the first RRSIG record in the response.
-///
-/// Returns `None` when no RRSIG is found or the signer name cannot be parsed.
-pub fn extract_signer_zone(response_wire: &[u8]) -> Option<String> {
-    let msg = crate::dns::dns_message::DnsMessage::from_bytes(response_wire).ok()?;
-    let rrsig_rr = msg
-        .answers
-        .iter()
-        .find(|rr| rr.record_type == RecordType::RRSIG)?;
-    let rrsig = super::rrsig::RrsigData::from_bytes(&rrsig_rr.rdata).ok()?;
-    Domain::from_uncompressed_wire(rrsig.signer_name)
+fn has_answer_of_type(wire: &[u8], qtype: RecordType) -> bool {
+    crate::dns::dns_message::DnsMessage::from_bytes(wire)
+        .is_ok_and(|msg| msg.answers.iter().any(|rr| rr.record_type == qtype))
 }
 
-/// Builds the zone hierarchy from `zone` up to and including the root.
+/// Lists, from the top down, the names at which a zone cut could separate the
+/// root from the zone that answers `qname`/`qtype`, in lowercase without a
+/// trailing dot.
 ///
-/// `"example.com"` → `["example.com", "com", "."]`
-fn zone_chain(zone: &str) -> Vec<String> {
-    let mut chain = Vec::new();
-    let mut current = zone.trim_end_matches('.').to_string();
-    if current.is_empty() {
-        current = ".".to_string();
+/// These are every ancestor of `qname` below the root, plus `qname` itself.
+/// A DS RRset lives on the parent side of its cut, so for a DS query `qname`
+/// itself is left out: the parent zone is the one that answers.
+///
+/// `"www.example.com"`, A → `["com", "example.com", "www.example.com"]`
+pub(super) fn cut_candidates(qname: &str, qtype: RecordType) -> Vec<String> {
+    let qname = qname.trim_end_matches('.').to_ascii_lowercase();
+    if qname.is_empty() {
+        return Vec::new();
     }
-    chain.push(current.clone());
-    while current != "." {
-        match Domain::new(&current).parent_zone() {
-            None => break,
-            Some(parent) => {
-                chain.push(parent.clone());
-                current = parent;
-            }
-        }
+    let mut names: Vec<String> = std::iter::successors(Some(qname.as_str()), |name| {
+        name.split_once('.').map(|(_, parent)| parent)
+    })
+    .map(str::to_string)
+    .collect();
+    names.reverse();
+    if qtype == RecordType::DS {
+        names.pop();
     }
-    chain
+    names
 }
 
 /// Builds a minimal DNS query wire for `zone` and `qtype` with EDNS DO=1.
@@ -219,51 +230,12 @@ mod tests {
     use crate::server::store::{CacheUpdate, DnsStoreMemory};
     use crate::utils::time::RealClock;
 
-    // Builds RRSIG rdata whose signer_name wire encodes `signer_zone`.
-    fn rrsig_rdata(signer_zone: &str) -> Vec<u8> {
-        let mut rdata = vec![0u8; 18];
-        rdata[0] = 0x00;
-        rdata[1] = 0x01; // type_covered = A
-        rdata[2] = 8; // algorithm = RSASHA256
-        rdata[3] = 2; // labels
-        rdata[4..8].copy_from_slice(&300u32.to_be_bytes());
-        rdata[8..12].copy_from_slice(&u32::MAX.to_be_bytes()); // sig_expiration = never
-        rdata[12..16].copy_from_slice(&0u32.to_be_bytes()); // sig_inception = epoch
-        rdata[16] = 0;
-        rdata[17] = 1; // key_tag
-        rdata.extend_from_slice(&Domain::new(signer_zone).to_canonical_wire());
-        rdata
-    }
-
-    // Returns a response wire containing one RRSIG with the given signer zone.
-    fn response_with_rrsig(signer_zone: &str) -> Vec<u8> {
-        let name = Domain::new("test.example.com");
-        let rrsig = DnsResourceRecord::new(
-            name,
-            RecordType::RRSIG,
-            RecordClass::IN,
-            300,
-            rrsig_rdata(signer_zone),
-        );
-        let mut hdr = DnsHeader::new();
-        hdr.query_response = true;
-        hdr.answer_count = 1;
-        DnsMessage {
-            header: hdr,
-            questions: vec![],
-            answers: vec![rrsig],
-            authority: vec![],
-            additional: vec![],
-        }
-        .to_bytes()
-    }
-
-    // Minimal store seeded with a DNSKEY entry for `zone`.
-    fn store_with_dnskey(zone: &str, wire: &[u8]) -> Arc<DnsStoreMemory<RealClock>> {
+    // Minimal store seeded with an entry for `name`/`qtype`.
+    fn store_with(name: &str, qtype: RecordType, wire: &[u8]) -> Arc<DnsStoreMemory<RealClock>> {
         let store = Arc::new(DnsStoreMemory::new());
         store.update(CacheUpdate::Positive {
-            qname: zone.to_string(),
-            qtype: RecordType::DNSKEY,
+            qname: name.to_string(),
+            qtype,
             wire: Arc::new(RawDnsWire::from_bytes(wire.to_vec())),
             ttl_secs: Some(3600),
             state: ValidationState::Indeterminate,
@@ -355,148 +327,35 @@ mod tests {
     }
 
     #[test]
-    fn zone_chain_single_label() {
-        assert_eq!(zone_chain("com"), vec!["com", "."]);
-    }
-
-    #[test]
-    fn zone_chain_two_labels() {
-        assert_eq!(zone_chain("example.com"), vec!["example.com", "com", "."]);
-    }
-
-    #[test]
-    fn zone_chain_root() {
-        assert_eq!(zone_chain("."), vec!["."]);
-    }
-
-    #[test]
-    fn zone_chain_strips_trailing_dot() {
-        assert_eq!(zone_chain("example.com."), vec!["example.com", "com", "."]);
-    }
-
-    #[test]
-    fn extract_signer_zone_returns_zone_from_rrsig() {
-        let wire = response_with_rrsig("example.com");
-        let zone = extract_signer_zone(&wire).expect("should extract signer zone");
-        assert_eq!(zone, "example.com");
-    }
-
-    #[test]
-    fn extract_signer_zone_no_rrsig_returns_none() {
-        // A response with only an A record has no RRSIG.
-        let name = Domain::new("example.com");
-        let answer =
-            DnsResourceRecord::new(name, RecordType::A, RecordClass::IN, 300, vec![1, 2, 3, 4]);
-        let mut hdr = DnsHeader::new();
-        hdr.query_response = true;
-        hdr.answer_count = 1;
-        let wire = DnsMessage {
-            header: hdr,
-            questions: vec![],
-            answers: vec![answer],
-            authority: vec![],
-            additional: vec![],
-        }
-        .to_bytes();
-        assert!(extract_signer_zone(&wire).is_none());
-    }
-
-    #[test]
-    fn extract_signer_zone_empty_bytes_returns_none() {
-        assert!(extract_signer_zone(&[]).is_none());
-    }
-
-    #[test]
-    fn extract_signer_zone_truncated_rrsig_rdata_returns_none() {
-        // RRSIG rdata shorter than the 18-byte fixed header cannot be parsed.
-        let name = Domain::new("example.com");
-        let rrsig = DnsResourceRecord::new(
-            name,
-            RecordType::RRSIG,
-            RecordClass::IN,
-            300,
-            vec![0u8; 10], // too short to parse
-        );
-        let mut hdr = DnsHeader::new();
-        hdr.query_response = true;
-        hdr.answer_count = 1;
-        let wire = DnsMessage {
-            header: hdr,
-            questions: vec![],
-            answers: vec![rrsig],
-            authority: vec![],
-            additional: vec![],
-        }
-        .to_bytes();
-        assert!(extract_signer_zone(&wire).is_none());
-    }
-
-    #[tokio::test]
-    async fn fetch_chain_uses_store_for_dnskey_cache_hit() {
-        // Store has a DNSKEY for "com"; a distinct resolver response proves the
-        // store is used and the resolver is NOT called for that zone.
-        let store_bytes = b"store-dnskey-data".to_vec();
-        let resolver_bytes = b"resolver-dnskey-data".to_vec();
-
-        let store = store_with_dnskey("com", &store_bytes);
-        let resolver = FakeResolver::instant(resolver_bytes);
-        let traverser = DnssecTraverser::new(Arc::clone(&resolver) as Arc<_>, Arc::clone(&store));
-
-        let chain = traverser.fetch_chain("com").await;
-
-        // Store data wins for "com".
+    fn cut_candidates_lists_every_ancestor_below_root_top_down() {
         assert_eq!(
-            chain
-                .dnskey_wires
-                .get("com")
-                .expect("com DNSKEY must be present"),
-            &store_bytes
+            cut_candidates("www.example.com", RecordType::A),
+            vec!["com", "example.com", "www.example.com"]
         );
     }
 
-    #[tokio::test]
-    async fn fetch_chain_fetches_dnskey_from_upstream_on_miss() {
-        let upstream_bytes = b"upstream-dnskey".to_vec();
-        let store = Arc::new(DnsStoreMemory::<RealClock>::new());
-        let resolver = FakeResolver::instant(upstream_bytes.clone());
-        let traverser = DnssecTraverser::new(Arc::clone(&resolver) as Arc<_>, Arc::clone(&store));
+    #[test]
+    fn cut_candidates_leaves_out_qname_for_ds() {
+        assert_eq!(cut_candidates("example.com", RecordType::DS), vec!["com"]);
+    }
 
-        let chain = traverser.fetch_chain("com").await;
-
-        // Both "com" and "." must be fetched from upstream.
-        assert!(
-            chain.dnskey_wires.contains_key("com"),
-            "com DNSKEY must be in chain"
-        );
-        assert!(
-            chain.dnskey_wires.contains_key("."),
-            "root DNSKEY must be in chain"
+    #[test]
+    fn cut_candidates_normalizes_case_and_trailing_dot() {
+        assert_eq!(
+            cut_candidates("Example.COM.", RecordType::A),
+            vec!["com", "example.com"]
         );
     }
 
-    #[tokio::test]
-    async fn fetch_chain_writes_upstream_dnskey_to_store() {
-        let upstream_bytes = b"upstream-dnskey".to_vec();
-        let store = Arc::new(DnsStoreMemory::<RealClock>::new());
-        let resolver = FakeResolver::instant(upstream_bytes.clone());
-        let traverser = DnssecTraverser::new(Arc::clone(&resolver) as Arc<_>, Arc::clone(&store));
-
-        traverser.fetch_chain("com").await;
-
-        // Fetched DNSKEY must be written to the store for future hits.
-        assert!(
-            matches!(
-                store.lookup("com", RecordType::DNSKEY),
-                LookupResult::RawWire { .. }
-            ),
-            "upstream DNSKEY must be cached in store"
-        );
+    #[test]
+    fn cut_candidates_is_empty_for_root() {
+        assert!(cut_candidates(".", RecordType::DNSKEY).is_empty());
     }
 
-    // Returns a response wire with one answer record of `qtype` carrying `ttl`.
-    fn response_with_ttl(qtype: RecordType, ttl: u32) -> Vec<u8> {
-        let name = Domain::new("com");
-        let rr = DnsResourceRecord::new(name, qtype, RecordClass::IN, ttl, vec![0u8; 4]);
+    // Returns a response wire with one answer record of `qtype` at `name` carrying `ttl`.
+    fn response_with_answer(name: &str, qtype: RecordType, ttl: u32) -> Vec<u8> {
+        let rr =
+            DnsResourceRecord::new(Domain::new(name), qtype, RecordClass::IN, ttl, vec![0u8; 4]);
         let mut hdr = DnsHeader::new();
         hdr.query_response = true;
         hdr.answer_count = 1;
@@ -510,67 +369,177 @@ mod tests {
         .to_bytes()
     }
 
-    #[tokio::test]
-    async fn fetch_chain_caches_dnskey_with_upstream_ttl_not_fallback() {
-        use crate::utils::time::{Clock, FakeClock};
+    // Returns a NODATA response wire whose authority SOA has the given TTL and MINIMUM.
+    fn nodata_with_soa(soa_ttl: u32, minimum: u32) -> Vec<u8> {
+        let mut rdata = Domain::new("a.root-servers.net").to_canonical_wire();
+        rdata.extend_from_slice(&Domain::new("nstld.verisign-grs.com").to_canonical_wire());
+        for field in [1u32, 1800, 900, 604800, minimum] {
+            rdata.extend_from_slice(&field.to_be_bytes());
+        }
+        let soa = DnsResourceRecord::new(
+            Domain::new("."),
+            RecordType::SOA,
+            RecordClass::IN,
+            soa_ttl,
+            rdata,
+        );
+        let mut hdr = DnsHeader::new();
+        hdr.query_response = true;
+        hdr.authority_count = 1;
+        DnsMessage {
+            header: hdr,
+            questions: vec![],
+            answers: vec![],
+            authority: vec![soa],
+            additional: vec![],
+        }
+        .to_bytes()
+    }
 
-        let upstream_bytes = response_with_ttl(RecordType::DNSKEY, 60);
-        let clock = FakeClock::new(0);
+    fn fake_clock_store() -> (
+        crate::utils::time::FakeClock,
+        Arc<DnsStoreMemory<crate::utils::time::FakeClock>>,
+    ) {
+        let clock = crate::utils::time::FakeClock::new(0);
         let store = Arc::new(DnsStoreMemory::with_config(
             crate::server::store::DnsStoreConfig {
                 clock: clock.clone(),
                 max_entries: 1024,
             },
         ));
-        let resolver = FakeResolver::instant(upstream_bytes);
+        (clock, store)
+    }
+
+    #[tokio::test]
+    async fn fetch_chain_uses_store_on_cache_hit() {
+        // A distinct resolver response proves the stored DS for "com" wins and
+        // the resolver is not asked for it.
+        let store_bytes = b"store-ds-data".to_vec();
+        let store = store_with("com", RecordType::DS, &store_bytes);
+        let resolver = FakeResolver::instant(b"resolver-data".to_vec());
         let traverser = DnssecTraverser::new(Arc::clone(&resolver) as Arc<_>, Arc::clone(&store));
 
-        traverser.fetch_chain("com").await;
-        assert!(
-            matches!(
-                store.lookup("com", RecordType::DNSKEY),
-                LookupResult::RawWire { .. }
-            ),
-            "entry must be present before its TTL elapses"
-        );
+        let chain = traverser.fetch_chain("example.com", RecordType::A).await;
 
-        // Advance well past the upstream's 60s TTL but short of the 3600s fallback;
-        // the entry must be gone, proving the real TTL (not the fallback) was used.
-        clock.set(clock.now_unix_millis() + 120_000);
+        assert_eq!(chain.ds_wires.get("com"), Some(&store_bytes));
+    }
+
+    #[tokio::test]
+    async fn fetch_chain_asks_ds_for_every_ancestor() {
+        let store = Arc::new(DnsStoreMemory::<RealClock>::new());
+        let resolver = FakeResolver::instant(b"unparseable".to_vec());
+        let traverser = DnssecTraverser::new(Arc::clone(&resolver) as Arc<_>, Arc::clone(&store));
+
+        let chain = traverser
+            .fetch_chain("www.example.com", RecordType::A)
+            .await;
+
+        let mut ds_names: Vec<_> = chain.ds_wires.keys().cloned().collect();
+        ds_names.sort();
+        assert_eq!(ds_names, vec!["com", "example.com", "www.example.com"]);
         assert!(
-            matches!(store.lookup("com", RecordType::DNSKEY), LookupResult::Miss),
-            "entry must have expired at the upstream's own TTL, not the 3600s fallback"
+            chain.dnskey_wires.contains_key("."),
+            "root DNSKEY must be fetched"
         );
     }
 
     #[tokio::test]
-    async fn fetch_chain_root_zone_has_no_ds() {
+    async fn fetch_chain_skips_child_dnskey_without_ds() {
+        // With no DS record in any answer, no child zone is signed, so only the
+        // root DNSKEY is worth fetching.
+        let store = Arc::new(DnsStoreMemory::<RealClock>::new());
+        let resolver = FakeResolver::instant(nodata_with_soa(3600, 3600));
+        let traverser = DnssecTraverser::new(Arc::clone(&resolver) as Arc<_>, Arc::clone(&store));
+
+        let chain = traverser.fetch_chain("example.com", RecordType::A).await;
+
+        assert_eq!(chain.dnskey_wires.keys().collect::<Vec<_>>(), vec!["."]);
+    }
+
+    #[tokio::test]
+    async fn fetch_chain_fetches_child_dnskey_when_ds_present() {
+        let store = Arc::new(DnsStoreMemory::<RealClock>::new());
+        let resolver = FakeResolver::instant(response_with_answer("com", RecordType::DS, 300));
+        let traverser = DnssecTraverser::new(Arc::clone(&resolver) as Arc<_>, Arc::clone(&store));
+
+        let chain = traverser.fetch_chain("example.com", RecordType::A).await;
+
+        assert!(chain.dnskey_wires.contains_key("."));
+        assert!(chain.dnskey_wires.contains_key("com"));
+        assert!(chain.dnskey_wires.contains_key("example.com"));
+    }
+
+    #[tokio::test]
+    async fn fetch_chain_writes_upstream_responses_to_store() {
+        let store = Arc::new(DnsStoreMemory::<RealClock>::new());
+        let resolver = FakeResolver::instant(b"upstream".to_vec());
+        let traverser = DnssecTraverser::new(Arc::clone(&resolver) as Arc<_>, Arc::clone(&store));
+
+        traverser.fetch_chain("com", RecordType::A).await;
+
+        assert!(matches!(
+            store.lookup("com", RecordType::DS),
+            LookupResult::RawWire { .. }
+        ));
+        assert!(matches!(
+            store.lookup(".", RecordType::DNSKEY),
+            LookupResult::RawWire { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn fetch_chain_caches_positive_answer_with_its_own_ttl() {
+        use crate::utils::time::Clock;
+
+        let (clock, store) = fake_clock_store();
+        let resolver = FakeResolver::instant(response_with_answer("com", RecordType::DS, 60));
+        let traverser = DnssecTraverser::new(Arc::clone(&resolver) as Arc<_>, Arc::clone(&store));
+
+        traverser.fetch_chain("com", RecordType::A).await;
+        assert!(matches!(
+            store.lookup("com", RecordType::DS),
+            LookupResult::RawWire { .. }
+        ));
+
+        // Past the answer's 60s TTL but short of the 3600s fallback.
+        clock.set(clock.now_unix_millis() + 120_000);
+        assert!(matches!(
+            store.lookup("com", RecordType::DS),
+            LookupResult::Miss
+        ));
+    }
+
+    #[tokio::test]
+    async fn fetch_chain_caches_negative_answer_with_soa_minimum() {
+        use crate::utils::time::Clock;
+
+        let (clock, store) = fake_clock_store();
+        let resolver = FakeResolver::instant(nodata_with_soa(600, 30));
+        let traverser = DnssecTraverser::new(Arc::clone(&resolver) as Arc<_>, Arc::clone(&store));
+
+        traverser.fetch_chain("com", RecordType::A).await;
+        assert!(matches!(
+            store.lookup("com", RecordType::DS),
+            LookupResult::RawWire { .. }
+        ));
+
+        // RFC 2308 §5: the lesser of the SOA TTL (600s) and MINIMUM (30s) applies.
+        clock.set(clock.now_unix_millis() + 60_000);
+        assert!(matches!(
+            store.lookup("com", RecordType::DS),
+            LookupResult::Miss
+        ));
+    }
+
+    #[tokio::test]
+    async fn fetch_chain_for_root_fetches_only_root_dnskey() {
         let store = Arc::new(DnsStoreMemory::<RealClock>::new());
         let resolver = FakeResolver::instant(b"any-bytes".to_vec());
         let traverser = DnssecTraverser::new(Arc::clone(&resolver) as Arc<_>, Arc::clone(&store));
 
-        let chain = traverser.fetch_chain(".").await;
+        let chain = traverser.fetch_chain(".", RecordType::NS).await;
 
-        // Root has no parent, so DS must never be fetched for ".".
-        assert!(chain.ds_wires.is_empty(), "root zone must have no DS");
-    }
-
-    #[tokio::test]
-    async fn fetch_chain_traverses_full_zone_chain() {
-        let store = Arc::new(DnsStoreMemory::<RealClock>::new());
-        let resolver = FakeResolver::instant(b"key-bytes".to_vec());
-        let traverser = DnssecTraverser::new(Arc::clone(&resolver) as Arc<_>, Arc::clone(&store));
-
-        let chain = traverser.fetch_chain("example.com").await;
-
-        // DNSKEY must be fetched at every zone level.
-        assert!(chain.dnskey_wires.contains_key("example.com"));
-        assert!(chain.dnskey_wires.contains_key("com"));
+        assert!(chain.ds_wires.is_empty(), "root has no parent to hold a DS");
         assert!(chain.dnskey_wires.contains_key("."));
-
-        // DS must be fetched at every non-root level.
-        assert!(chain.ds_wires.contains_key("example.com"));
-        assert!(chain.ds_wires.contains_key("com"));
-        assert!(!chain.ds_wires.contains_key("."), "root must have no DS");
     }
 }

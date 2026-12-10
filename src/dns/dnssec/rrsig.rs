@@ -151,16 +151,20 @@ fn verify_with_ring(
             let key = signature::UnparsedPublicKey::new(&signature::ED25519, public_key);
             key.verify(message, sig)
         }
+        // RFC 5702 §2 allows RSA keys shorter than 2048 bits, and signed TLDs
+        // such as org still sign with 1024-bit ZSKs. ring names the variants
+        // that accept them "legacy", but rejecting them would make those
+        // zones unverifiable.
         Algorithm::RsaSha256 => {
             let key = signature::UnparsedPublicKey::new(
-                &signature::RSA_PKCS1_2048_8192_SHA256,
+                &signature::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
                 decode_rsa_key_der(public_key)?,
             );
             key.verify(message, sig)
         }
         Algorithm::RsaSha512 => {
             let key = signature::UnparsedPublicKey::new(
-                &signature::RSA_PKCS1_2048_8192_SHA512,
+                &signature::RSA_PKCS1_1024_8192_SHA512_FOR_LEGACY_USE_ONLY,
                 decode_rsa_key_der(public_key)?,
             );
             key.verify(message, sig)
@@ -373,6 +377,36 @@ mod tests {
         let der = decode_rsa_key_der(&dns_key).unwrap();
         let key = signature::UnparsedPublicKey::new(&signature::RSA_PKCS1_2048_8192_SHA256, der);
         key.verify(b"hello dnssec", SIG).unwrap();
+    }
+
+    #[test]
+    fn rsa_sha256_accepts_1024_bit_key() {
+        const MODULUS: &[u8] = &[
+            165, 67, 230, 202, 160, 18, 167, 11, 101, 82, 180, 179, 33, 95, 128, 30, 237, 189, 150,
+            71, 19, 163, 27, 133, 91, 39, 65, 61, 225, 90, 69, 94, 31, 223, 28, 100, 193, 137, 1,
+            237, 249, 167, 233, 171, 186, 243, 135, 209, 6, 52, 58, 166, 187, 129, 76, 224, 129,
+            17, 84, 81, 4, 248, 175, 237, 97, 44, 217, 34, 203, 77, 239, 135, 174, 198, 128, 104,
+            190, 245, 239, 3, 24, 3, 143, 180, 76, 171, 126, 143, 233, 160, 78, 150, 39, 37, 191,
+            72, 230, 181, 173, 195, 196, 244, 123, 63, 102, 170, 85, 228, 121, 138, 6, 57, 190,
+            210, 4, 144, 105, 228, 210, 81, 74, 54, 168, 191, 96, 120, 251, 161,
+        ];
+        const SIG: &[u8] = &[
+            92, 209, 252, 200, 88, 228, 239, 162, 89, 225, 13, 71, 137, 157, 0, 198, 49, 215, 196,
+            127, 248, 113, 253, 69, 33, 178, 253, 69, 115, 158, 170, 222, 178, 87, 65, 27, 185,
+            193, 64, 34, 196, 92, 85, 177, 132, 93, 19, 11, 17, 6, 133, 20, 96, 8, 31, 251, 225,
+            34, 194, 247, 87, 32, 155, 43, 99, 122, 152, 229, 34, 160, 42, 66, 255, 78, 72, 17,
+            198, 5, 98, 141, 84, 207, 239, 187, 64, 237, 65, 49, 56, 72, 128, 19, 139, 56, 196,
+            214, 226, 156, 133, 247, 195, 11, 242, 162, 92, 9, 77, 164, 1, 84, 198, 216, 136, 55,
+            56, 247, 205, 172, 78, 99, 233, 223, 137, 32, 188, 78, 202, 253,
+        ];
+
+        let mut dns_key = vec![3u8, 0x01, 0x00, 0x01];
+        dns_key.extend_from_slice(MODULUS);
+
+        assert_eq!(
+            verify_with_ring(Algorithm::RsaSha256, &dns_key, b"hello dnssec", SIG),
+            Ok(())
+        );
     }
 
     #[test]
