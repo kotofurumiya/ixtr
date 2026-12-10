@@ -225,9 +225,9 @@ MIT - see [LICENSE](LICENSE).
 
 ## References
 
-- [RFC 1034 - Domain Names: Concepts and Facilities](https://datatracker.ietf.org/doc/html/rfc1034)
-- [RFC 1035 - Domain Names: Implementation and Specification](https://datatracker.ietf.org/doc/html/rfc1035)
-- [RFC 1123 - Requirements for Internet Hosts: Application and Support](https://datatracker.ietf.org/doc/html/rfc1123)
+- [RFC 1034 - Domain names - concepts and facilities](https://datatracker.ietf.org/doc/html/rfc1034)
+- [RFC 1035 - Domain names - implementation and specification](https://datatracker.ietf.org/doc/html/rfc1035)
+- [RFC 1123 - Requirements for Internet Hosts - Application and Support](https://datatracker.ietf.org/doc/html/rfc1123)
 - [RFC 1982 - Serial Number Arithmetic](https://datatracker.ietf.org/doc/html/rfc1982)
 - [RFC 1996 - A Mechanism for Prompt Notification of Zone Changes (DNS NOTIFY)](https://datatracker.ietf.org/doc/html/rfc1996)
 - [RFC 2136 - Dynamic Updates in the Domain Name System (DNS UPDATE)](https://datatracker.ietf.org/doc/html/rfc2136)
@@ -257,7 +257,7 @@ MIT - see [LICENSE](LICENSE).
 - [RFC 6891 - Extension Mechanisms for DNS (EDNS(0))](https://datatracker.ietf.org/doc/html/rfc6891)
 - [RFC 6895 - Domain Name System (DNS) IANA Considerations](https://datatracker.ietf.org/doc/html/rfc6895)
 - [RFC 7344 - Automating DNSSEC Delegation Trust Maintenance](https://datatracker.ietf.org/doc/html/rfc7344)
-- [RFC 7766 - DNS Transport over TCP: Implementation Requirements](https://datatracker.ietf.org/doc/html/rfc7766)
+- [RFC 7766 - DNS Transport over TCP - Implementation Requirements](https://datatracker.ietf.org/doc/html/rfc7766)
 - [RFC 7828 - The edns-tcp-keepalive EDNS0 Option](https://datatracker.ietf.org/doc/html/rfc7828)
 - [RFC 7858 - Specification for DNS over Transport Layer Security (TLS)](https://datatracker.ietf.org/doc/html/rfc7858)
 - [RFC 7873 - Domain Name System (DNS) Cookies](https://datatracker.ietf.org/doc/html/rfc7873)
