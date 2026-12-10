@@ -68,7 +68,7 @@ impl<'a> RrsigData<'a> {
     ///
     /// Concatenates RRSIG rdata (excluding the Signature field) with the canonical RRs.
     /// `dnskey_rdata` byte 3 supplies the algorithm field.
-    pub(super) fn build_signature_base(
+    pub(crate) fn build_signature_base(
         &self,
         dnskey_rdata: &[u8],
         rrset_canonical: &[Vec<u8>],

@@ -1,5 +1,7 @@
 //! Shared helpers for integration tests and benchmarks.
 
+pub mod signed_zone;
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;

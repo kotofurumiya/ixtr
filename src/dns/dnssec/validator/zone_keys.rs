@@ -216,7 +216,7 @@ fn key_tag(dnskey_rdata: &[u8]) -> Option<u16> {
 /// Returns the Labels value an RRSIG over an RRset at `owner` carries when it
 /// signs that name itself: the label count, not counting a leading wildcard
 /// label or the root (RFC 4034 §3.1.3).
-pub(super) fn rrsig_labels(owner: &[u8]) -> u8 {
+pub(crate) fn rrsig_labels(owner: &[u8]) -> u8 {
     let labels = self_and_ancestors(owner).count() - 1;
     let wildcard = owner.starts_with(&[1, b'*']);
     (labels - usize::from(wildcard)) as u8
@@ -234,7 +234,7 @@ fn ancestor_with_labels(name: &[u8], labels: u8) -> &[u8] {
 /// Encodes one RR in the canonical form that RRSIGs cover (RFC 4034 §6.2), with
 /// the owner replaced by `owner`, the name the signature was made over, and the
 /// TTL replaced by the RRSIG's Original TTL.
-pub(super) fn encode_rr_canonical(
+pub(crate) fn encode_rr_canonical(
     owner: &[u8],
     rr: &DnsResourceRecord,
     original_ttl: u32,

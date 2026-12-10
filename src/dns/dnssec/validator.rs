@@ -1,6 +1,6 @@
 mod delegation;
 mod denial;
-mod zone_keys;
+pub(crate) mod zone_keys;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -300,7 +300,5 @@ impl DnssecValidator for StandardDnssecValidator {
     }
 }
 
-#[cfg(test)]
-mod test_zone;
 #[cfg(test)]
 mod tests;

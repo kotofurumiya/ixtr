@@ -1,20 +1,20 @@
-use super::test_zone::{NOW, TestZone, hashed, response, unsigned};
 use super::*;
 use crate::dns::dns_message::{DnsResourceRecord, ResponseCode};
+use crate::test_support::signed_zone::{EXPIRATION, NOW, SignedZone, hashed, response, unsigned};
 
 /// A signed hierarchy `.` → `com` → `example.com`, each with its own key.
 struct Hierarchy {
-    root: TestZone,
-    com: TestZone,
-    example: TestZone,
+    root: SignedZone,
+    com: SignedZone,
+    example: SignedZone,
 }
 
 impl Hierarchy {
     fn new() -> Self {
         Self {
-            root: TestZone::new("."),
-            com: TestZone::new("com"),
-            example: TestZone::new("example.com"),
+            root: SignedZone::new("."),
+            com: SignedZone::new("com"),
+            example: SignedZone::new("example.com"),
         }
     }
 
@@ -171,7 +171,7 @@ fn expired_signatures_are_bogus() {
         RecordType::A,
         answer,
         &world.chain_to_www(),
-        super::test_zone::EXPIRATION + 1,
+        EXPIRATION + 1,
     );
     assert_eq!(state, ValidationState::Bogus);
 }
@@ -179,7 +179,7 @@ fn expired_signatures_are_bogus() {
 #[test]
 fn root_keys_not_matching_the_trust_anchor_are_bogus() {
     let world = Hierarchy::new();
-    let impostor = TestZone::new(".");
+    let impostor = SignedZone::new(".");
     let mut chain = world.chain_to_www();
     chain.dnskey_wires.insert(
         ".".to_string(),
@@ -200,7 +200,7 @@ fn root_keys_not_matching_the_trust_anchor_are_bogus() {
 #[test]
 fn child_keys_not_matching_the_parent_ds_are_bogus() {
     let world = Hierarchy::new();
-    let impostor = TestZone::new("example.com");
+    let impostor = SignedZone::new("example.com");
     let mut chain = world.chain_to_www();
     chain.dnskey_wires.insert(
         "example.com".to_string(),
