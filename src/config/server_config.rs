@@ -1,11 +1,16 @@
 use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::dns::resolver::{ForwardingResolver, Resolver, parse_upstream_addr};
+use crate::utils::backoff::ExponentialBackoff;
 use crate::utils::logger::{LogLevel, LogRecord, Logger};
+
+/// Longest failure cache duration RFC 9520 §3.2 allows.
+const MAX_FAILURE_CACHE_SECS: u64 = 300;
 
 /// Reads an env var and parses it into `T`, falling back to `default`.
 ///
@@ -278,6 +283,14 @@ pub struct ResolverConfig {
     /// Source for iterative mode root hints: file path or HTTP(S) URL to an RFC 1035
     /// zone file. Required when `mode = Iterative`; read from `IXTR_RESOLVER_ROOT_HINTS_PATH`.
     pub root_hints_path: Option<String>,
+    /// How long each upstream exchange waits for a reply (milliseconds).
+    pub upstream_timeout_ms: u64,
+    /// How long a query that failed upstream is answered with SERVFAIL without
+    /// being sent upstream again, after its first failure (seconds). Each
+    /// consecutive failure doubles the duration up to `failure_cache_max_secs`.
+    pub failure_cache_secs: u64,
+    /// Longest failure cache duration (seconds, at most 300 per RFC 9520 §3.2).
+    pub failure_cache_max_secs: u64,
 }
 
 impl Default for ResolverConfig {
@@ -291,6 +304,9 @@ impl Default for ResolverConfig {
             socket_pool_per_thread: 8,
             socket_pool_per_thread_max: usize::MAX,
             root_hints_path: None,
+            upstream_timeout_ms: 5_000,
+            failure_cache_secs: 5,
+            failure_cache_max_secs: MAX_FAILURE_CACHE_SECS,
         }
     }
 }
@@ -346,6 +362,34 @@ impl ResolverConfig {
             .map(|v| v.to_lowercase() == "true")
             .unwrap_or(defaults.enable_cache);
 
+        let upstream_timeout_ms = parse_env(
+            "IXTR_RESOLVER_UPSTREAM_TIMEOUT_MS",
+            defaults.upstream_timeout_ms,
+            true,
+            on_warn,
+        );
+
+        // RFC 9520 §3.2 bounds the failure cache duration to 1 s .. 5 min.
+        let mut failure_cache_secs_within_rfc = |key: &str, default: u64| {
+            let secs = parse_env(key, default, true, on_warn);
+            if secs > MAX_FAILURE_CACHE_SECS {
+                on_warn(&format!(
+                    "{key}={secs} exceeds {MAX_FAILURE_CACHE_SECS}, using {MAX_FAILURE_CACHE_SECS}"
+                ));
+                MAX_FAILURE_CACHE_SECS
+            } else {
+                secs
+            }
+        };
+        let failure_cache_secs = failure_cache_secs_within_rfc(
+            "IXTR_RESOLVER_FAILURE_CACHE_SEC",
+            defaults.failure_cache_secs,
+        );
+        let failure_cache_max_secs = failure_cache_secs_within_rfc(
+            "IXTR_RESOLVER_FAILURE_CACHE_MAX_SEC",
+            defaults.failure_cache_max_secs,
+        );
+
         let cache_positive_ttl_override =
             parse_env_positive("IXTR_RESOLVER_CACHE_POSITIVE_TTL_SEC", on_warn);
         let cache_negative_ttl_override =
@@ -360,7 +404,24 @@ impl ResolverConfig {
             socket_pool_per_thread,
             socket_pool_per_thread_max,
             root_hints_path,
+            upstream_timeout_ms,
+            failure_cache_secs,
+            failure_cache_max_secs,
         }
+    }
+
+    /// How long each upstream exchange waits for a reply.
+    pub fn upstream_timeout(&self) -> Duration {
+        Duration::from_millis(self.upstream_timeout_ms)
+    }
+
+    /// The schedule for how long a failed query is answered without going
+    /// upstream again. A minimum above the maximum is lowered to the maximum.
+    pub fn failure_backoff(&self) -> ExponentialBackoff {
+        ExponentialBackoff::new(
+            Duration::from_secs(self.failure_cache_secs),
+            Duration::from_secs(self.failure_cache_max_secs),
+        )
     }
 
     /// Builds a [`Resolver`] from this config if DNS resolution is enabled.
@@ -415,12 +476,16 @@ impl ResolverConfig {
                     return None;
                 }
 
-                Some(Arc::new(Resolver::Forwarding(ForwardingResolver::new(
-                    upstreams,
-                    self.socket_pool_per_thread,
-                    self.socket_pool_per_thread_max,
-                    worker_threads,
-                ))))
+                Some(Arc::new(Resolver::Forwarding(
+                    ForwardingResolver::new(
+                        upstreams,
+                        self.socket_pool_per_thread,
+                        self.socket_pool_per_thread_max,
+                        worker_threads,
+                    )
+                    .with_upstream_timeout(self.upstream_timeout())
+                    .with_failure_backoff(self.failure_backoff()),
+                )))
             }
         }
     }
@@ -744,6 +809,40 @@ mod tests {
                 );
             },
         );
+
+        // IXTR_RESOLVER_UPSTREAM_TIMEOUT_MS: valid value, and zero falls back to the default
+        with_var("IXTR_RESOLVER_UPSTREAM_TIMEOUT_MS", "1500", || {
+            let resolver = IxtrServerConfig::from_env(|_| {}).resolver;
+            assert_eq!(resolver.upstream_timeout(), Duration::from_millis(1500));
+        });
+        with_var("IXTR_RESOLVER_UPSTREAM_TIMEOUT_MS", "0", || {
+            let resolver = IxtrServerConfig::from_env(|_| {}).resolver;
+            assert_eq!(resolver.upstream_timeout(), Duration::from_secs(5));
+        });
+
+        // IXTR_RESOLVER_FAILURE_CACHE_SEC and _MAX_SEC: valid values, zero falls
+        // back to the default, and values above RFC 9520's 5 minutes are capped
+        for (min_input, max_input, expected_min, expected_max) in [
+            ("30", "120", 30, 120),
+            ("0", "0", 5, 300),
+            ("3600", "3600", 300, 300),
+        ] {
+            with_var("IXTR_RESOLVER_FAILURE_CACHE_SEC", min_input, || {
+                with_var("IXTR_RESOLVER_FAILURE_CACHE_MAX_SEC", max_input, || {
+                    let backoff = IxtrServerConfig::from_env(|_| {})
+                        .resolver
+                        .failure_backoff();
+                    assert_eq!(
+                        (backoff.initial(), backoff.max()),
+                        (
+                            Duration::from_secs(expected_min),
+                            Duration::from_secs(expected_max)
+                        ),
+                        "input: {min_input}, {max_input}"
+                    );
+                });
+            });
+        }
 
         // IXTR_TCP_CONNECTIONS_MAX - valid and invalid
         with_var("IXTR_TCP_CONNECTIONS_MAX", "500", || {

@@ -3,6 +3,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::dns::dns_message::{
     DnsHeader, DnsMessage, DnsQuestion, DnsResourceRecord, Domain, RecordClass, RecordType,
@@ -13,6 +14,7 @@ use super::Resolve;
 use super::inflight::{CoalesceKey, CoalesceRole, InflightTracker};
 use super::root_hints::{RootHintStore, store_with_addrs};
 use super::transport::DnsTransport;
+use crate::utils::backoff::ExponentialBackoff;
 
 const DEFAULT_MAX_HOPS: u8 = 16;
 
@@ -27,6 +29,8 @@ pub enum IterativeResolverError {
     AllFailed(std::io::Error),
     #[error("coalesced upstream failed")]
     Coalesced,
+    #[error("resolution failed recently and is not retried yet")]
+    RecentlyFailed,
 }
 
 /// Resolves DNS queries via iterative name server traversal starting from root hints.
@@ -63,7 +67,7 @@ impl IterativeResolver {
         Self {
             roots: Arc::new(RootHintStore::new()),
             transport: DnsTransport::new(pool_size_per_thread),
-            inflight: Arc::new(InflightTracker::new()),
+            inflight: Arc::new(InflightTracker::default()),
             max_hops: DEFAULT_MAX_HOPS,
             ns_addrs: HashMap::new(),
         }
@@ -75,6 +79,22 @@ impl IterativeResolver {
     /// processes queries.
     pub fn with_roots(self, roots: Arc<RootHintStore>) -> Self {
         Self { roots, ..self }
+    }
+
+    /// Sets how long each exchange with a name server waits for a reply.
+    pub fn with_upstream_timeout(mut self, timeout: Duration) -> Self {
+        self.transport.timeout = timeout;
+        self
+    }
+
+    /// Sets the schedule for how long a query whose resolution failed is answered with
+    /// SERVFAIL without being resolved again (RFC 9520 §3.2). The delay
+    /// grows with each consecutive failure of the same query.
+    pub fn with_failure_backoff(self, failure_backoff: ExponentialBackoff) -> Self {
+        Self {
+            inflight: Arc::new(InflightTracker::new(failure_backoff)),
+            ..self
+        }
     }
 
     /// Overrides the root hints used as the starting point for iteration.
@@ -130,6 +150,7 @@ impl IterativeResolver {
                 }
                 _ => Err(IterativeResolverError::Coalesced),
             },
+            CoalesceRole::RecentlyFailed => Err(IterativeResolverError::RecentlyFailed),
         }
     }
 

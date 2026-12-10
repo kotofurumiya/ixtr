@@ -1,3 +1,4 @@
+pub mod backoff;
 pub mod container;
 pub mod instance_id;
 pub mod logger;

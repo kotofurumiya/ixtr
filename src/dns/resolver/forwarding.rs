@@ -1,6 +1,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -11,6 +12,7 @@ use super::inflight::{CoalesceKey, CoalesceRole, InflightTracker};
 use super::transport::DnsTransport;
 use crate::dns::dns_message::ResponseCode;
 use crate::dns::dns_message::wire::RawDnsWire;
+use crate::utils::backoff::ExponentialBackoff;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -34,6 +36,8 @@ pub enum ForwardingResolverError {
     },
     #[error("coalesced upstream failed")]
     Coalesced,
+    #[error("upstream query failed recently and is not retried yet")]
+    RecentlyFailed,
 }
 
 /// Forwards DNS queries to a prioritized list of upstream resolvers.
@@ -72,7 +76,23 @@ impl ForwardingResolver {
         Self {
             upstreams,
             transport: DnsTransport::new(effective),
-            inflight: Arc::new(InflightTracker::new()),
+            inflight: Arc::new(InflightTracker::default()),
+        }
+    }
+
+    /// Sets how long each upstream exchange waits for a reply.
+    pub fn with_upstream_timeout(mut self, timeout: Duration) -> Self {
+        self.transport.timeout = timeout;
+        self
+    }
+
+    /// Sets the schedule for how long a query that failed at every upstream is answered with
+    /// SERVFAIL without being sent upstream again (RFC 9520 §3.2). The delay
+    /// grows with each consecutive failure of the same query.
+    pub fn with_failure_backoff(self, failure_backoff: ExponentialBackoff) -> Self {
+        Self {
+            inflight: Arc::new(InflightTracker::new(failure_backoff)),
+            ..self
         }
     }
 
@@ -112,6 +132,7 @@ impl ForwardingResolver {
                 Ok(Some(resp)) => Ok((*resp).clone()),
                 _ => Err(ForwardingResolverError::Coalesced),
             },
+            CoalesceRole::RecentlyFailed => Err(ForwardingResolverError::RecentlyFailed),
         }
     }
 }
