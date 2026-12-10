@@ -56,7 +56,6 @@ pub(crate) fn finalize_response(mut msg: DnsMessage, ctx: &ResponseContext) -> V
     // forwarded upstream answer, which may carry a malformed RRset verbatim).
     msg.normalize_rrset_ttls();
 
-    let is_udp = ctx.is_udp();
     if ctx.edns_payload.is_some() {
         // Drop any OPT copied from the request to prevent duplicates.
         msg.additional
@@ -69,26 +68,24 @@ pub(crate) fn finalize_response(mut msg: DnsMessage, ctx: &ResponseContext) -> V
         msg.header.additional_count = msg.additional.len() as u16;
     }
 
+    let bytes = msg.to_bytes();
+    if !ctx.is_udp() {
+        return bytes;
+    }
+
     // For UDP, cap the payload limit at SERVER_UDP_PAYLOAD_SIZE regardless of
     // what the client advertises: larger datagrams risk fragmentation drops
     // (DNS Flag Day 2020), which is a silent timeout instead of a TCP retry.
-    if is_udp {
-        let limit =
-            ctx.edns_payload
-                .map_or(512, |payload| payload.min(SERVER_UDP_PAYLOAD_SIZE)) as usize;
-        let est = msg.header.size
-            + msg.questions.iter().map(|q| q.size).sum::<usize>()
-            + msg.answers.iter().map(|r| r.size).sum::<usize>()
-            + msg.authority.iter().map(|r| r.size).sum::<usize>()
-            + msg.additional.iter().map(|r| r.size).sum::<usize>();
-        if est > limit {
-            msg.header.truncation = true;
-            msg.answers.clear();
-            msg.authority.clear();
-            msg.header.answer_count = 0;
-            msg.header.authority_count = 0;
-        }
+    let limit = ctx
+        .edns_payload
+        .map_or(512, |payload| payload.min(SERVER_UDP_PAYLOAD_SIZE)) as usize;
+    if bytes.len() <= limit {
+        return bytes;
     }
-
+    msg.header.truncation = true;
+    msg.answers.clear();
+    msg.authority.clear();
+    msg.header.answer_count = 0;
+    msg.header.authority_count = 0;
     msg.to_bytes()
 }

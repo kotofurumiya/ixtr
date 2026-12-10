@@ -27,6 +27,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::dns::errors::DnsMessageError;
 
+/// DO ("DNSSEC OK") bit within the flags half of the EDNS OPT TTL field
+/// (RFC 6891 §6.1.3, RFC 3225 §3).
+const EDNS_FLAG_DO: u32 = 0x8000;
+
 #[derive(Debug, Clone)]
 pub struct DnsMessage {
     pub header: DnsHeader,
@@ -148,6 +152,49 @@ impl DnsMessage {
                 .retain(|rr| rr.record_type != RecordType::OPT);
             self.header.additional_count = self.additional.len() as u16;
         }
+    }
+
+    /// Reports whether the requester set the EDNS DO bit, asking for DNSSEC
+    /// records in the response (RFC 3225 §3).
+    ///
+    /// A request without an OPT record never has DO set.
+    pub fn dnssec_ok(&self) -> bool {
+        self.additional
+            .iter()
+            .find(|rr| rr.record_type == RecordType::OPT)
+            .is_some_and(|opt| opt.ttl & EDNS_FLAG_DO != 0)
+    }
+
+    /// Replaces any EDNS OPT record with one that advertises `udp_payload_size` and
+    /// sets the DO bit, so that the answering server includes DNSSEC records
+    /// (RFC 3225 §3, RFC 6891 §6.1.3).
+    ///
+    /// Options carried in the original OPT record are dropped: they describe the
+    /// original requester's transport, not the hop this message is sent over.
+    pub fn request_dnssec_records(&mut self, udp_payload_size: u16) {
+        self.strip_opt();
+        let mut opt = DnsResourceRecord::edns_opt(udp_payload_size, None);
+        opt.ttl = EDNS_FLAG_DO;
+        self.additional.push(opt);
+        self.header.additional_count = self.additional.len() as u16;
+    }
+
+    /// Removes DNSSEC records from a response to a requester that did not set DO
+    /// (RFC 4035 §3.2.1).
+    ///
+    /// RRSIG, NSEC and NSEC3 records are removed from every section, except answer
+    /// records whose type is `qtype`: a requester that asked for one of those types
+    /// explicitly receives it regardless of DO.
+    pub fn strip_dnssec_records(&mut self, qtype: RecordType) {
+        self.answers
+            .retain(|rr| rr.record_type == qtype || !rr.record_type.is_dnssec_proof());
+        self.authority
+            .retain(|rr| !rr.record_type.is_dnssec_proof());
+        self.additional
+            .retain(|rr| !rr.record_type.is_dnssec_proof());
+        self.header.answer_count = self.answers.len() as u16;
+        self.header.authority_count = self.authority.len() as u16;
+        self.header.additional_count = self.additional.len() as u16;
     }
 
     /// Normalizes every RRset (matching owner name and type) in the answer, authority,
@@ -404,5 +451,83 @@ fn normalize_section_ttls(records: &mut [DnsResourceRecord]) {
             .min()
             .unwrap();
         records[i].ttl = min_ttl;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(rtype: RecordType) -> DnsResourceRecord {
+        DnsResourceRecord::new(
+            Domain::new("example.com"),
+            rtype,
+            RecordClass::IN,
+            300,
+            vec![0; 4],
+        )
+    }
+
+    fn signed_response() -> DnsMessage {
+        let mut msg = DnsMessage::query(1, "example.com", RecordType::A);
+        msg.answers = vec![record(RecordType::A), record(RecordType::RRSIG)];
+        msg.authority = vec![record(RecordType::NSEC), record(RecordType::SOA)];
+        msg.additional = vec![record(RecordType::NSEC3)];
+        msg.header.answer_count = 2;
+        msg.header.authority_count = 2;
+        msg.header.additional_count = 1;
+        msg
+    }
+
+    #[test]
+    fn request_dnssec_records_sets_do_and_replaces_client_opt() {
+        let mut msg = DnsMessage::query(1, "example.com", RecordType::A);
+        assert!(!msg.dnssec_ok());
+        msg.additional
+            .push(DnsResourceRecord::edns_opt(512, Some(10)));
+        msg.header.additional_count = 1;
+        assert!(!msg.dnssec_ok(), "an OPT without DO must not count as DO=1");
+
+        msg.request_dnssec_records(1232);
+
+        assert!(msg.dnssec_ok());
+        assert_eq!(msg.header.additional_count, 1);
+        let opts: Vec<_> = msg
+            .additional
+            .iter()
+            .filter(|r| r.record_type == RecordType::OPT)
+            .collect();
+        assert_eq!(opts.len(), 1, "the client's OPT must be replaced, not kept");
+        assert!(
+            opts[0].rdata.is_empty(),
+            "client EDNS options must not be forwarded"
+        );
+    }
+
+    #[test]
+    fn strip_dnssec_records_removes_proofs_from_every_section() {
+        let mut msg = signed_response();
+        msg.strip_dnssec_records(RecordType::A);
+
+        let types = |rs: &[DnsResourceRecord]| rs.iter().map(|r| r.record_type).collect::<Vec<_>>();
+        assert_eq!(types(&msg.answers), [RecordType::A]);
+        assert_eq!(types(&msg.authority), [RecordType::SOA]);
+        assert!(msg.additional.is_empty());
+        assert_eq!(msg.header.answer_count, 1);
+        assert_eq!(msg.header.authority_count, 1);
+        assert_eq!(msg.header.additional_count, 0);
+    }
+
+    #[test]
+    fn strip_dnssec_records_keeps_explicitly_queried_type_in_answers() {
+        // RFC 4035 §3.2.1: a query for RRSIG itself gets the RRSIG answer.
+        let mut msg = signed_response();
+        msg.strip_dnssec_records(RecordType::RRSIG);
+        assert_eq!(msg.answers.len(), 2);
+        assert!(
+            msg.authority
+                .iter()
+                .all(|r| r.record_type != RecordType::NSEC)
+        );
     }
 }

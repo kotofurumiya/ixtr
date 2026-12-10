@@ -73,7 +73,6 @@ fn bench_handler_hit_rate(c: &mut Criterion, hit_pct: u8) {
 
     // Wrap query in Arc so each iteration pays Arc::clone, not Vec::clone.
     let query_msg = Arc::new(DnsMessage::query(0, "bench-0.fake", RecordType::A));
-    let query_raw = Arc::new(query_msg.to_bytes());
 
     let handler = Arc::new(
         QueryHandler::<NoopResolver>::new(None, Arc::new(NoopLogger)).with_tcp_keepalive_100ms(50),
@@ -94,19 +93,19 @@ fn bench_handler_hit_rate(c: &mut Criterion, hit_pct: u8) {
             b.to_async(&rt).iter(|| {
                 let h = Arc::clone(&handler);
                 let m = Arc::clone(&query_msg);
-                let r = Arc::clone(&query_raw);
                 let wire = Arc::clone(&hit_wire);
                 let idx = counter.fetch_add(1, Ordering::Relaxed);
                 let result = if is_hit(hit_pct, idx) {
                     LookupResult::RawWire {
                         wire,
+                        without_proof: None,
                         state: ValidationState::Indeterminate,
                         elapsed_secs: 0,
                     }
                 } else {
                     LookupResult::Miss
                 };
-                async move { black_box(h.handle(&m, &r, result, transport).await) }
+                async move { black_box(h.handle(&m, result, transport).await) }
             });
         });
         g.finish();
@@ -134,7 +133,6 @@ fn bench_cache_hit_0(c: &mut Criterion) {
 fn bench_forward_latency_0ms(c: &mut Criterion) {
     let rt = common::build_runtime(1);
     let query_msg = Arc::new(DnsMessage::query(0, "miss.fake", RecordType::A));
-    let query_raw = Arc::new(query_msg.to_bytes());
     let fake_resp = DnsMessage::a_response(0, "miss.fake", [127, 0, 0, 1], 300).to_bytes();
     let resolver = FakeResolver::instant(fake_resp);
     let handler = Arc::new(
@@ -150,8 +148,7 @@ fn bench_forward_latency_0ms(c: &mut Criterion) {
         b.to_async(&rt).iter(|| {
             let h = Arc::clone(&handler);
             let m = Arc::clone(&query_msg);
-            let r = Arc::clone(&query_raw);
-            async move { black_box(h.handle(&m, &r, LookupResult::Miss, Transport::Udp).await) }
+            async move { black_box(h.handle(&m, LookupResult::Miss, Transport::Udp).await) }
         });
     });
     g.finish();
@@ -161,7 +158,6 @@ fn bench_forward_latency_0ms(c: &mut Criterion) {
 fn bench_forward_latency_1ms(c: &mut Criterion) {
     let rt = common::build_runtime(1);
     let query_msg = Arc::new(DnsMessage::query(0, "miss.fake", RecordType::A));
-    let query_raw = Arc::new(query_msg.to_bytes());
     let fake_resp = DnsMessage::a_response(0, "miss.fake", [127, 0, 0, 1], 300).to_bytes();
     let resolver = FakeResolver::with_latency(fake_resp, Duration::from_millis(1));
     let handler = Arc::new(
@@ -177,8 +173,7 @@ fn bench_forward_latency_1ms(c: &mut Criterion) {
         b.to_async(&rt).iter(|| {
             let h = Arc::clone(&handler);
             let m = Arc::clone(&query_msg);
-            let r = Arc::clone(&query_raw);
-            async move { black_box(h.handle(&m, &r, LookupResult::Miss, Transport::Udp).await) }
+            async move { black_box(h.handle(&m, LookupResult::Miss, Transport::Udp).await) }
         });
     });
     g.finish();

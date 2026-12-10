@@ -29,7 +29,7 @@ use crate::server::dns_metrics::{
     dns_query_count_attrs, dns_query_dropped_attrs, dns_query_type_count_attrs,
     dns_response_count_attrs,
 };
-use crate::server::protocol::{QueryHandler, RequestContext, Transport};
+use crate::server::protocol::{HandleOutcome, QueryHandler, RequestContext, Transport};
 use crate::server::store::{DnsStore, LookupResult, write_upstream_to_cache};
 use crate::server::zone_registry::ZoneRegistry;
 use crate::utils::logger::{LogLevel, LogRecord, Logger, log_lazy};
@@ -55,6 +55,9 @@ pub trait AnyQueryProcessor: Send + Sync + 'static {
     /// - The query type is not ANY (RFC 8482 requires a synthetic response).
     /// - The query has no additional records (EDNS OPT payload negotiation must be skipped).
     /// - The cached response is ≤ 512 bytes (standard UDP limit without EDNS).
+    /// - The response served holds no RRSIG, NSEC or NSEC3 records, which a query
+    ///   without EDNS (and therefore without DO) must not receive. A signed entry
+    ///   qualifies through the proof-free copy the cache keeps alongside it.
     ///
     /// Returns `None` for any miss or when the conditions above are not met.
     /// Callers must fall back to [`process_query_dyn`] on `None`.
@@ -81,9 +84,9 @@ pub struct QueryProcessor<S: DnsStore, R: Resolve, V: DnssecValidator = NoopDnss
     pub(crate) handler: Arc<QueryHandler<R>>,
     pub(crate) traverser: Option<DnssecTraverser<R, S>>,
     pub(crate) validator: Arc<V>,
-    /// Gates caching of freshly resolved *upstream* answers only (`needs_upstream` in
-    /// `process_query`). It never gates reading the store: this server's own zone
-    /// data and any already-cached answers are always served regardless of this flag.
+    /// Gates caching of freshly resolved *upstream* answers only. It never gates
+    /// reading the store or DNSSEC validation: this server's own zone data and any
+    /// already-cached answers are always served regardless of this flag.
     pub(crate) enable_cache: bool,
     pub(crate) cache_positive_ttl_override: Option<u32>,
     pub(crate) cache_negative_ttl_override: Option<u32>,
@@ -196,20 +199,9 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
         // upstream answers and this server's own authoritative zone data (written by
         // `ZoneRegistry`), and the latter must always be servable even when the
         // resolver cache is disabled. `enable_cache` below only gates whether a fresh
-        // upstream resolution gets written back into that same store (see
-        // `needs_upstream`): "don't cache resolver answers" must never mean "don't
-        // serve my own zones".
+        // upstream resolution gets written back into that same store: "don't cache
+        // resolver answers" must never mean "don't serve my own zones".
         let cache_hit: LookupResult = self.resolve_from_store(raw);
-
-        // Cache write-back is only needed when the request required upstream forwarding.
-        // Definitive cache hits (RawWire / Nxdomain / Nodata) already have authoritative data.
-        let needs_upstream = self.enable_cache
-            && !matches!(
-                &cache_hit,
-                LookupResult::RawWire { .. }
-                    | LookupResult::Nxdomain { .. }
-                    | LookupResult::Nodata { .. }
-            );
 
         // Parse the DNS message; produce FORMERR or drop silently on failure.
         let request = match parse_or_result(raw, &*self.ctx.logger, &req_ctx.peer) {
@@ -241,71 +233,68 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
         });
 
         // Dispatch to handler: serve from cache, authoritative, or forwarding upstream.
-        let handled = self
-            .handler
-            .handle(&request, raw, cache_hit, transport)
-            .await;
+        let wire = match self.handler.handle(&request, cache_hit, transport).await {
+            HandleOutcome::Reply(bytes) => return QueryResult::Response(bytes),
+            HandleOutcome::Upstream(wire) => wire,
+        };
 
-        if needs_upstream
-            && self.handler.has_resolver()
-            && let Some(upstream_bytes) = &handled.upstream_for_cache
-        {
-            self.validate_and_cache(
+        let state = self.validate_upstream(&request.questions, &wire).await;
+        if self.enable_cache
+            && let Err(e) = write_upstream_to_cache(
+                &*self.store,
+                wire.as_ref(),
                 &request.questions,
-                upstream_bytes,
-                request.header.checking_disabled,
+                state,
+                self.cache_positive_ttl_override,
+                self.cache_negative_ttl_override,
             )
-            .await;
+        {
+            self.ctx
+                .logger
+                .log(LogRecord::new(LogLevel::Warn, e.to_string()));
         }
 
-        QueryResult::Response(handled.client_bytes)
+        QueryResult::Response(
+            self.handler
+                .serve_wire(&wire, &request, state, 0, transport),
+        )
     }
 
-    /// Validates the DNSSEC state of a fresh upstream response and writes it to the cache.
+    /// Determines the DNSSEC state of a fresh upstream response.
     ///
-    /// `checking_disabled` mirrors the client's CD bit: a CD=1 query never has AD set
-    /// in its response regardless of what validation would find (RFC 4035 §3.2.2), so
-    /// the chain fetch that validation depends on is skipped entirely rather than
-    /// spending extra upstream round trips on a result the client discards.
-    async fn validate_and_cache(
+    /// Runs whatever the client's CD bit says: the verdict is cached and later
+    /// served to clients that do want validation, and CD only changes how a
+    /// `Bogus` verdict is answered (RFC 4035 §3.2.2).
+    async fn validate_upstream(
         &self,
         questions: &[DnsQuestion],
-        response: &[u8],
-        checking_disabled: bool,
-    ) {
-        let Some(q) = questions.first() else { return };
+        response: &RawDnsWire,
+    ) -> ValidationState {
+        let Some(q) = questions.first() else {
+            return ValidationState::Indeterminate;
+        };
 
         // Fetch DNSKEY/DS chain when a traverser is available and the response is signed.
-        let chain_data = if checking_disabled {
-            log_lazy(&*self.ctx.logger, LogLevel::Debug, || {
-                LogRecord::new(
-                    LogLevel::Debug,
-                    "DNSSEC chain fetch skipped: query has CD=1",
-                )
-                .field("qname", q.name.to_string())
-            });
-            DnssecChainData::default()
-        } else if let Some(traverser) = &self.traverser {
-            match extract_signer_zone(response) {
-                Some(zone) => {
-                    log_lazy(&*self.ctx.logger, LogLevel::Debug, || {
-                        LogRecord::new(LogLevel::Debug, "DNSSEC chain fetch")
-                            .field("signer_zone", zone.clone())
-                    });
-                    traverser.fetch_chain(&zone).await
-                }
-                None => DnssecChainData::default(),
+        let chain_data = match (&self.traverser, extract_signer_zone(response.as_ref())) {
+            (Some(traverser), Some(zone)) => {
+                log_lazy(&*self.ctx.logger, LogLevel::Debug, || {
+                    LogRecord::new(LogLevel::Debug, "DNSSEC chain fetch")
+                        .field("signer_zone", zone.clone())
+                });
+                traverser.fetch_chain(&zone).await
             }
-        } else {
-            DnssecChainData::default()
+            _ => DnssecChainData::default(),
         };
 
         // RFC 4035 §4.9: the AD bit may only be set by a server that performed its
         // own verification. An upstream's AD bit is not evidence of anything here;
-        // only this validator's own result determines the cached state (RFC 5625).
-        let state =
-            self.validator
-                .validate(&q.name.to_string(), q.record_type, response, &chain_data);
+        // only this validator's own result determines the state (RFC 5625).
+        let state = self.validator.validate(
+            &q.name.to_string(),
+            q.record_type,
+            response.as_ref(),
+            &chain_data,
+        );
         if let Some(metrics) = &self.ctx.metrics {
             metrics.increment_counter(
                 &DNS_DNSSEC_VALIDATION_COUNT,
@@ -313,18 +302,7 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
                 1,
             );
         }
-        if let Err(e) = write_upstream_to_cache(
-            &*self.store,
-            response,
-            questions,
-            state,
-            self.cache_positive_ttl_override,
-            self.cache_negative_ttl_override,
-        ) {
-            self.ctx
-                .logger
-                .log(LogRecord::new(LogLevel::Warn, e.to_string()));
-        }
+        state
     }
 }
 
@@ -393,18 +371,27 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
         // Direct wire-format lookup: decodes qname into a stack buffer without
         // allocating a String. Only serves positive hits; others fall through to full path.
         let LookupResult::RawWire {
-            wire: cached,
+            wire,
+            without_proof,
             state,
             elapsed_secs,
         } = self.store.lookup_wire(raw)
         else {
             return None;
         };
+        // A query without OPT cannot set DO, so it gets the cached answer without
+        // DNSSEC proof records (RFC 4035 §3.2.1).
+        let cached = without_proof.unwrap_or(wire);
 
         // Arc<RawDnsWire> → &RawDnsWire → &[u8] (two levels of as_ref).
         let cached_bytes: &[u8] = cached.as_ref().as_ref();
         // Reject if the cached response exceeds the standard UDP limit.
         if cached_bytes.len() > 512 {
+            return None;
+        }
+        // Proof records the cache could not remove need the full path, which decodes
+        // and re-encodes the message.
+        if cached.carries_dnssec_proof() {
             return None;
         }
 
@@ -576,6 +563,7 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
         self.build_referral(&qname, qtype)
             .map(|wire| LookupResult::RawWire {
                 wire,
+                without_proof: None,
                 state: ValidationState::Indeterminate,
                 elapsed_secs: 0,
             })
@@ -1320,7 +1308,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validate_and_cache_validator_result_is_written_to_store() {
+    async fn validate_upstream_validator_result_is_written_to_store() {
         let domain = "dnssec.example.com";
         let upstream = fake_upstream_response(domain, RecordType::A, false);
         let p = make_processor_with_resolver_and_validator(
@@ -1342,7 +1330,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validate_and_cache_records_dns_dnssec_validation_count() {
+    async fn validate_upstream_records_dns_dnssec_validation_count() {
         use crate::utils::metrics::MetricsRegistry;
 
         let domain = "dnssec-metrics.example.com";
@@ -1365,7 +1353,7 @@ mod tests {
             .counters
             .iter()
             .find(|c| c.name == DNS_DNSSEC_VALIDATION_COUNT.name)
-            .expect("dns.dnssec.validation.count must be recorded after validate_and_cache");
+            .expect("dns.dnssec.validation.count must be recorded after upstream validation");
         assert_eq!(validation_count.value, 1);
         assert_eq!(
             validation_count.attributes,
@@ -1374,7 +1362,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validate_and_cache_secure_validator_result_is_stored() {
+    async fn validate_upstream_secure_validator_result_is_stored() {
         let domain = "secure.example.com";
         let upstream = fake_upstream_response(domain, RecordType::A, false);
         let p = make_processor_with_resolver_and_validator(
@@ -1392,7 +1380,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validate_and_cache_upstream_ad_bit_does_not_promote_indeterminate() {
+    async fn validate_upstream_upstream_ad_bit_does_not_promote_indeterminate() {
         // RFC 4035 §4.9: only this server's own validation may assert AD. An
         // upstream AD=1 on a response our validator can't vouch for must NOT
         // promote Indeterminate to Secure.
@@ -1417,7 +1405,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validate_and_cache_no_ad_bit_keeps_indeterminate() {
+    async fn validate_upstream_no_ad_bit_keeps_indeterminate() {
         let domain = "no-ad.example.com";
         let upstream = fake_upstream_response(domain, RecordType::A, false);
         let p = make_processor_with_resolver_and_validator(upstream, Arc::new(NoopDnssecValidator));
@@ -1436,7 +1424,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validate_and_cache_with_traverser_fetches_chain_as_side_effect() {
+    async fn validate_upstream_with_traverser_fetches_chain_as_side_effect() {
         // When a traverser is present and the upstream response carries an RRSIG,
         // the traverser must attempt to fetch DNSKEY/DS, which writes them to the
         // store as a side effect we can observe.
@@ -1483,6 +1471,177 @@ mod tests {
         assert_eq!(state, ValidationState::Secure);
     }
 
+    /// Builds an upstream answer for `domain` that carries an A record and its RRSIG.
+    fn signed_answer_response(domain: &str) -> Vec<u8> {
+        let mut msg =
+            DnsMessage::from_bytes(&fake_upstream_response(domain, RecordType::A, false)).unwrap();
+        let mut rrsig_rdata = vec![0u8; 18];
+        rrsig_rdata.push(0); // signer name: root
+        msg.answers.push(DnsResourceRecord::new(
+            Domain::new(domain),
+            RecordType::RRSIG,
+            RecordClass::IN,
+            300,
+            rrsig_rdata,
+        ));
+        msg.header.answer_count = 2;
+        msg.to_bytes()
+    }
+
+    /// Builds a client query for `domain` with the given DO and CD bits.
+    fn client_query(id: u16, domain: &str, dnssec_ok: bool, checking_disabled: bool) -> Vec<u8> {
+        let mut q = DnsMessage::query(id, domain, RecordType::A);
+        q.header.checking_disabled = checking_disabled;
+        if dnssec_ok {
+            q.request_dnssec_records(1232);
+        }
+        q.to_bytes()
+    }
+
+    async fn reply_to(
+        p: &QueryProcessor<DnsStoreMemory<RealClock>, FakeResolver, impl DnssecValidator>,
+        query: &[u8],
+    ) -> DnsMessage {
+        let QueryResult::Response(bytes) = p.process_query(query, Transport::Udp, &peer()).await
+        else {
+            panic!("expected a response");
+        };
+        DnsMessage::from_bytes(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn upstream_query_always_sets_do() {
+        // A DO=0 client still needs the upstream signatures for local validation.
+        let domain = "do-forward.example.com";
+        let resolver = FakeResolver::instant(fake_upstream_response(domain, RecordType::A, false));
+        let mut p =
+            make_processor_with_resolver_and_validator(vec![], Arc::new(NoopDnssecValidator));
+        p.handler = Arc::new(
+            QueryHandler::new(Some(Arc::clone(&resolver)), Arc::clone(&p.ctx.logger))
+                .with_tcp_keepalive_100ms(5),
+        );
+
+        p.process_query(
+            &client_query(1, domain, false, false),
+            Transport::Udp,
+            &peer(),
+        )
+        .await;
+
+        let sent = resolver.last_request().expect("the miss must be forwarded");
+        assert!(DnsMessage::from_bytes(&sent).unwrap().dnssec_ok());
+    }
+
+    #[tokio::test]
+    async fn dnssec_records_reach_only_clients_that_set_do() {
+        let domain = "do-strip.example.com";
+        let p = make_processor_with_resolver_and_validator(
+            signed_answer_response(domain),
+            Arc::new(NoopDnssecValidator),
+        );
+        let has_rrsig =
+            |m: &DnsMessage| m.answers.iter().any(|r| r.record_type == RecordType::RRSIG);
+
+        // The first query is a miss served from the upstream wire, the second a cache hit.
+        let without_do = reply_to(&p, &client_query(1, domain, false, false)).await;
+        let with_do = reply_to(&p, &client_query(2, domain, true, false)).await;
+        let without_do_cached = reply_to(&p, &client_query(3, domain, false, false)).await;
+
+        assert!(!has_rrsig(&without_do), "DO=0 miss must not carry RRSIG");
+        assert!(has_rrsig(&with_do), "DO=1 must receive RRSIG");
+        assert!(
+            !has_rrsig(&without_do_cached),
+            "DO=0 hit must not carry RRSIG"
+        );
+        assert_eq!(without_do.answers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bogus_upstream_answer_fails_unless_checking_disabled() {
+        let domain = "bogus.example.com";
+        let p = make_processor_with_resolver_and_validator(
+            fake_upstream_response(domain, RecordType::A, false),
+            Arc::new(FakeDnssecValidator::always(ValidationState::Bogus)),
+        );
+
+        let checked = reply_to(&p, &client_query(1, domain, true, false)).await;
+        assert_eq!(checked.header.response_code, ResponseCode::ServerFailure);
+        assert!(checked.answers.is_empty());
+
+        // RFC 4035 §3.2.2: CD=1 hands the data over for the client to judge.
+        let unchecked = reply_to(&p, &client_query(2, domain, true, true)).await;
+        assert_eq!(unchecked.header.response_code, ResponseCode::NoError);
+        assert_eq!(unchecked.answers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ad_bit_reflects_local_verdict_only() {
+        let domain = "ad-local.example.com";
+        let upstream = fake_upstream_response(domain, RecordType::A, true /* AD=1 */);
+
+        let unvalidated = make_processor_with_resolver_and_validator(
+            upstream.clone(),
+            Arc::new(NoopDnssecValidator),
+        );
+        let reply = reply_to(&unvalidated, &client_query(1, domain, true, false)).await;
+        assert!(
+            !reply.header.authentic_data,
+            "upstream AD must not pass through"
+        );
+
+        let secure = make_processor_with_resolver_and_validator(
+            upstream,
+            Arc::new(FakeDnssecValidator::always(ValidationState::Secure)),
+        );
+        let reply = reply_to(&secure, &client_query(2, domain, true, false)).await;
+        assert!(
+            reply.header.authentic_data,
+            "a local Secure verdict must set AD"
+        );
+    }
+
+    #[tokio::test]
+    async fn validation_runs_with_cache_disabled() {
+        let domain = "no-cache.example.com";
+        let mut p = make_processor_with_resolver_and_validator(
+            fake_upstream_response(domain, RecordType::A, false),
+            Arc::new(FakeDnssecValidator::always(ValidationState::Bogus)),
+        );
+        p.enable_cache = false;
+
+        let reply = reply_to(&p, &client_query(1, domain, false, false)).await;
+        assert_eq!(reply.header.response_code, ResponseCode::ServerFailure);
+        assert!(matches!(
+            p.store.lookup(domain, RecordType::A),
+            LookupResult::Miss
+        ));
+    }
+
+    #[tokio::test]
+    async fn fastpath_serves_signed_cache_entries_without_proof() {
+        // A query without OPT cannot set DO, so the fastpath must answer from the
+        // copy of the cached answer that has its RRSIG removed.
+        let domain = "fastpath-signed.example.com";
+        let p = make_processor_with_resolver_and_validator(
+            signed_answer_response(domain),
+            Arc::new(NoopDnssecValidator),
+        );
+        p.process_query(
+            &client_query(1, domain, true, false),
+            Transport::Udp,
+            &peer(),
+        )
+        .await;
+
+        let bytes = p
+            .wire_fastpath(&build_query(2, domain))
+            .expect("signed entry must be served by the fastpath");
+        let reply = DnsMessage::from_bytes(&bytes).unwrap();
+        assert_eq!(reply.header.id, 2);
+        assert_eq!(reply.answers.len(), 1);
+        assert_eq!(reply.answers[0].record_type, RecordType::A);
+    }
+
     /// Builds a `QueryProcessor` wired with a real `DnssecTraverser` so its
     /// chain-fetch side effects (writing DNSKEY to the store) are observable.
     fn make_processor_with_traverser(
@@ -1512,11 +1671,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validate_and_cache_skips_chain_fetch_when_query_cd_set() {
-        // A CD=1 query never gets AD=1 regardless of validation, so the chain fetch
-        // that validation depends on must be skipped rather than spending extra
-        // upstream round trips on a result the client discards.
-        let domain = "cd-skip.example.com";
+    async fn validate_upstream_runs_chain_fetch_even_when_query_cd_set() {
+        // The verdict is cached and later served to CD=0 clients, so a CD=1 query
+        // must still trigger full validation; CD only changes how Bogus is answered.
+        let domain = "cd-set.example.com";
         let store = Arc::new(DnsStoreMemory::<RealClock>::new());
         let resolver = FakeResolver::instant(signed_upstream_response(domain));
         let p = make_processor_with_traverser(Arc::clone(&store), resolver);
@@ -1529,15 +1687,18 @@ mod tests {
         .await;
 
         assert!(
-            matches!(store.lookup(domain, RecordType::DNSKEY), LookupResult::Miss),
-            "fetch_chain must not run for a CD=1 query"
+            matches!(
+                store.lookup(domain, RecordType::DNSKEY),
+                LookupResult::RawWire { .. }
+            ),
+            "fetch_chain must run for a CD=1 query"
         );
     }
 
     #[tokio::test]
-    async fn validate_and_cache_runs_chain_fetch_when_query_cd_not_set() {
-        // Complements the test above: with CD=0, the chain fetch proceeds normally
-        // and its DNSKEY side effect is observable in the store.
+    async fn validate_upstream_runs_chain_fetch_when_query_cd_not_set() {
+        // With CD=0 the chain fetch runs and its DNSKEY side effect is observable
+        // in the store.
         let domain = "cd-clear.example.com";
         let store = Arc::new(DnsStoreMemory::<RealClock>::new());
         let resolver = FakeResolver::instant(signed_upstream_response(domain));
