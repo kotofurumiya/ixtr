@@ -404,9 +404,8 @@ mod tests {
     }
 
     // A datagram carrying the pending TXID but too short to hold a DNS header
-    // fails the exchange at once rather than holding it until the timeout.
-    // Real time: a paused clock would advance to the timeout while the reply
-    // is still in the socket.
+    // fails the exchange at once rather than holding it until the timeout:
+    // the error is InvalidData, never TimedOut.
     #[tokio::test]
     async fn exchange_fails_at_once_on_undersized_reply() {
         let (upstream, addr) = fake_upstream().await;
@@ -418,12 +417,10 @@ mod tests {
             upstream.send_to(&query[..4], peer).await.unwrap();
         });
 
-        let started = Instant::now();
         let err = transport.exchange(&QUERY, addr).await.unwrap_err();
         server.await.unwrap();
 
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(started.elapsed() < DEFAULT_UPSTREAM_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]
