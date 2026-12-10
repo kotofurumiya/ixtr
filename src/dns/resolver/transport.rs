@@ -260,6 +260,8 @@ impl DnsTransport {
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::oneshot;
+
     use super::*;
 
     /// Minimal query header: TXID 0xABCD, RD=1, one question counted but the
@@ -283,56 +285,60 @@ mod tests {
         (sock, addr)
     }
 
+    // The matching reply is sent only after peek shows the stray queued, so
+    // the arrival order is fixed by the socket's FIFO receive queue rather
+    // than by timing or UDP delivery order.
     #[tokio::test]
-    async fn exchange_skips_stray_datagram_and_accepts_matching_reply() {
-        let (upstream, addr) = fake_upstream().await;
-        let server = tokio::spawn(async move {
-            let mut buf = [0u8; 512];
-            let (n, peer) = upstream.recv_from(&mut buf).await.unwrap();
-            let query = &buf[..n];
-            let stray_txid = [query[0] ^ 0xFF, query[1]];
-            upstream
-                .send_to(&reply(query, stray_txid, 1), peer)
-                .await
-                .unwrap();
-            upstream
-                .send_to(&reply(query, [query[0], query[1]], 2), peer)
-                .await
-                .unwrap();
-        });
+    async fn recv_reply_skips_stray_datagram_and_accepts_matching_reply() {
+        let (upstream, upstream_addr) = fake_upstream().await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(upstream_addr).await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let txid = [0x12, 0x34];
+        let stray_txid = [0x56, 0x78];
 
-        let resp = DnsTransport::new(1).exchange(&QUERY, addr).await.unwrap();
-        server.await.unwrap();
+        upstream
+            .send_to(&reply(&QUERY, stray_txid, 1), client_addr)
+            .await
+            .unwrap();
+        let mut head = [0u8; 2];
+        client.peek(&mut head).await.unwrap();
+        assert_eq!(head, stray_txid, "the stray is first in the queue");
+        upstream
+            .send_to(&reply(&QUERY, txid, 2), client_addr)
+            .await
+            .unwrap();
 
-        assert_eq!(&resp[0..2], &QUERY[0..2], "caller TXID is restored");
+        let resp = DnsTransport::recv_reply(&client, INITIAL_BUF_SIZE, &txid)
+            .await
+            .unwrap();
+
+        assert_eq!(&resp[0..2], &txid);
         assert_eq!(resp.last(), Some(&2), "the matching reply is accepted");
     }
 
     // A losing exchange in an upstream race is dropped while it waits, which
     // returns its socket to the pool with the reply still in flight. The next
     // exchange on that socket must not mistake that reply for its own.
+    //
+    // The late reply must reach the socket before the second exchange's reply.
+    // Both leave the same upstream socket for the same client socket in that
+    // order, and loopback delivers them in order on the platforms this runs on.
     #[tokio::test]
     async fn exchange_ignores_late_reply_to_cancelled_exchange() {
         let (upstream, addr) = fake_upstream().await;
         let transport = DnsTransport::new(1);
 
-        let cancelled = timeout(Duration::from_millis(50), transport.exchange(&QUERY, addr)).await;
-        assert!(
-            cancelled.is_err(),
-            "first exchange is cancelled while waiting"
-        );
-
+        let (first_received_tx, first_received_rx) = oneshot::channel();
         let server = tokio::spawn(async move {
             let mut first = [0u8; 512];
             let (n1, _) = upstream.recv_from(&mut first).await.unwrap();
+            first_received_tx.send(()).unwrap();
+            // The second query only arrives after the first exchange is gone,
+            // so answering both now makes the first answer a late one.
             let mut second = [0u8; 512];
             let (n2, peer) = upstream.recv_from(&mut second).await.unwrap();
             let (first, second) = (&first[..n1], &second[..n2]);
-            assert_ne!(
-                &first[0..2],
-                &second[0..2],
-                "each exchange uses its own TXID"
-            );
             upstream
                 .send_to(&reply(first, [first[0], first[1]], 1), peer)
                 .await
@@ -341,12 +347,28 @@ mod tests {
                 .send_to(&reply(second, [second[0], second[1]], 2), peer)
                 .await
                 .unwrap();
+            first[0..2] == second[0..2]
         });
 
+        // Cancel the first exchange once the upstream has its query, as the
+        // forwarding race does to a losing upstream.
+        tokio::select! {
+            _ = transport.exchange(&QUERY, addr) => panic!("first exchange got no reply to finish on"),
+            _ = first_received_rx => {}
+        }
+
         let resp = transport.exchange(&QUERY, addr).await.unwrap();
-        server.await.unwrap();
+        let txids_collided = server.await.unwrap();
 
         assert_eq!(&resp[0..2], &QUERY[0..2], "caller TXID is restored");
-        assert_eq!(resp.last(), Some(&2), "the late reply is discarded");
+        // The upstream TXID is random. If the second exchange draws the same
+        // one as the first, the late reply is indistinguishable from its own
+        // reply and accepting it is correct.
+        let expected_marker = if txids_collided { 1 } else { 2 };
+        assert_eq!(
+            resp.last(),
+            Some(&expected_marker),
+            "the late reply is discarded"
+        );
     }
 }
