@@ -131,16 +131,19 @@ impl TestZone {
         )])
     }
 
-    /// Builds this zone's NSEC3 record (SHA-1, no salt, no extra iterations),
-    /// signed, for the hash range from `owner_hash` to `next_hash`.
+    /// Builds this zone's NSEC3 record (SHA-1, no salt, `iterations` extra
+    /// hash rounds), signed, for the hash range from `owner_hash` to `next_hash`.
     pub(super) fn nsec3(
         &self,
         owner_hash: &[u8],
         next_hash: &[u8],
+        iterations: u16,
         opt_out: bool,
         types: &[RecordType],
     ) -> Vec<DnsResourceRecord> {
-        let mut rdata = vec![1, u8::from(opt_out), 0, 0, 0, next_hash.len() as u8];
+        let mut rdata = vec![1, u8::from(opt_out)];
+        rdata.extend_from_slice(&iterations.to_be_bytes());
+        rdata.extend_from_slice(&[0, next_hash.len() as u8]);
         rdata.extend_from_slice(next_hash);
         rdata.extend_from_slice(&type_bitmap(types));
         let owner = Domain::new(format!("{}.{}", base32hex(owner_hash), self.name));
@@ -216,8 +219,9 @@ pub(super) fn response(
 }
 
 /// NSEC3 hash of `name` with the parameters [`TestZone::nsec3`] uses.
-pub(super) fn hashed(name: &str) -> Vec<u8> {
-    nsec3_hash(1, 0, &[], &Domain::new(name).to_canonical_wire()).expect("SHA-1 is supported")
+pub(super) fn hashed(name: &str, iterations: u16) -> Vec<u8> {
+    nsec3_hash(1, iterations, &[], &Domain::new(name).to_canonical_wire())
+        .expect("SHA-1 is supported")
 }
 
 /// Encodes an RFC 4034 §4.1.2 type bitmap; every type must be below 256.

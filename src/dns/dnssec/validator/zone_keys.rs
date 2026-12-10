@@ -2,7 +2,7 @@
 //! made against it.
 
 use crate::dns::dns_message::{DnsMessage, DnsResourceRecord, Domain, RecordType};
-use crate::dns::dnssec::nsec::self_and_ancestors;
+use crate::dns::dnssec::nsec::{is_strict_subdomain, names_equal, self_and_ancestors};
 use crate::dns::dnssec::{DnskeyRdata, RrsigData, verify_rrsig};
 
 use super::denial::DenialRecords;
@@ -76,7 +76,9 @@ impl ZoneKeys {
         rtype: RecordType,
         now: u32,
     ) -> bool {
-        self.is_signed_as(records, owner, rtype, rrsig_labels(owner), now)
+        let owner_labels = rrsig_labels(owner);
+        self.verified_labels(records, owner, rtype, now, |labels| labels == owner_labels)
+            .is_some()
     }
 
     /// Returns whether the `rtype` RRset owned by `owner` in the answer section
@@ -93,63 +95,73 @@ impl ZoneKeys {
         now: u32,
     ) -> bool {
         let owner_labels = rrsig_labels(owner);
-        let mut labels: Vec<u8> = self
-            .signatures(&response.answers, owner, rtype)
-            .map(|sig| sig.labels)
-            .filter(|&labels| labels <= owner_labels)
-            .collect();
-        // Try a signature over the name itself before any wildcard expansion.
-        labels.sort_unstable_by(|a, b| b.cmp(a));
-        labels.dedup();
-        labels.into_iter().any(|labels| {
-            if !self.is_signed_as(&response.answers, owner, rtype, labels, now) {
-                return false;
+        // RFC 4035 §5.3.1: a Labels field above the owner's label count cannot
+        // describe this name.
+        match self.verified_labels(&response.answers, owner, rtype, now, |labels| {
+            labels <= owner_labels
+        }) {
+            None => false,
+            Some(labels) if labels == owner_labels => true,
+            Some(labels) => {
+                let closest_encloser = ancestor_with_labels(owner, labels);
+                DenialRecords::collect(&response.authority, self, now)
+                    .proves_expansion(owner, closest_encloser)
             }
-            if labels == owner_labels {
-                return true;
-            }
-            let closest_encloser = ancestor_with_labels(owner, labels);
-            DenialRecords::collect(&response.authority, self, now)
-                .proves_expansion(owner, closest_encloser)
-        })
+        }
     }
 
-    /// Returns whether an RRSIG whose Labels field is `labels` verifies the
-    /// `rtype` RRset at `owner`.
+    /// Returns the Labels field of an RRSIG from this zone that verifies the
+    /// `rtype` RRset at `owner`, among those whose Labels field `accepts`.
     ///
-    /// RFC 4035 §5.3.2: a Labels value below the owner's own label count means
-    /// the RRset was synthesized from a wildcard, and the signature covers the
-    /// wildcard name formed from the rightmost `labels` labels of `owner`.
-    fn is_signed_as(
+    /// Signatures over the name itself are tried before wildcard ones. A
+    /// Labels value below the owner's own label count means the RRset was
+    /// synthesized from a wildcard, and the signature covers the wildcard name
+    /// formed from the rightmost `labels` labels of `owner` (RFC 4035 §5.3.2).
+    fn verified_labels(
         &self,
         records: &[DnsResourceRecord],
         owner: &[u8],
         rtype: RecordType,
-        labels: u8,
         now: u32,
-    ) -> bool {
+        accepts: impl Fn(u8) -> bool,
+    ) -> Option<u8> {
+        // RFC 4035 §5.3.1: only the zone that holds the RRset may sign it, so
+        // these keys say nothing about names outside their zone.
+        if !(names_equal(owner, &self.zone) || is_strict_subdomain(owner, &self.zone)) {
+            return None;
+        }
         let mut rrset: Vec<&DnsResourceRecord> = records
             .iter()
             .filter(|rr| rr.record_type == rtype && owned_by(rr, owner))
             .collect();
         if rrset.is_empty() {
-            return false;
+            return None;
         }
         // RFC 4034 §6.3: the signed form is the RRset sorted by rdata, without duplicates.
         rrset.sort_by(|a, b| a.rdata.cmp(&b.rdata));
         rrset.dedup_by(|a, b| a.rdata == b.rdata);
 
-        let signed_owner = if labels == rrsig_labels(owner) {
-            owner.to_vec()
-        } else {
-            let mut wildcard = vec![1, b'*'];
-            wildcard.extend_from_slice(ancestor_with_labels(owner, labels));
-            wildcard
-        };
+        let mut signatures: Vec<RrsigData> = self
+            .signatures(records, owner, rtype)
+            .filter(|sig| accepts(sig.labels))
+            .collect();
+        signatures.sort_by_key(|sig| std::cmp::Reverse(sig.labels));
 
-        self.signatures(records, owner, rtype)
-            .filter(|sig| sig.labels == labels)
-            .any(|sig| {
+        // Every RRSIG and every key sharing its key tag costs one public-key
+        // operation, and the sender chooses how many of each to supply
+        // (CVE-2023-50387). A real zone needs a handful at most, even during
+        // a key rollover.
+        let mut checks_left = MAX_SIGNATURE_CHECKS;
+        signatures
+            .into_iter()
+            .find(|sig| {
+                let signed_owner = if sig.labels == rrsig_labels(owner) {
+                    owner.to_vec()
+                } else {
+                    let mut wildcard = vec![1, b'*'];
+                    wildcard.extend_from_slice(ancestor_with_labels(owner, sig.labels));
+                    wildcard
+                };
                 let canonical: Vec<Vec<u8>> = rrset
                     .iter()
                     .map(|rr| encode_rr_canonical(&signed_owner, rr, sig.original_ttl))
@@ -157,8 +169,15 @@ impl ZoneKeys {
                 self.keys
                     .iter()
                     .filter(|key| key_tag(key) == Some(sig.key_tag))
-                    .any(|key| verify_rrsig(&sig, key, &canonical, now).is_ok())
+                    .any(|key| {
+                        if checks_left == 0 {
+                            return false;
+                        }
+                        checks_left -= 1;
+                        verify_rrsig(sig, key, &canonical, now).is_ok()
+                    })
             })
+            .map(|sig| sig.labels)
     }
 
     /// Iterates the RRSIGs at `owner` in `records` that this zone made over an
@@ -179,6 +198,9 @@ impl ZoneKeys {
             })
     }
 }
+
+/// The most public-key operations spent on verifying one RRset.
+const MAX_SIGNATURE_CHECKS: usize = 8;
 
 /// Whether `rr` is owned by `owner`, given in canonical wire form.
 pub(super) fn owned_by(rr: &DnsResourceRecord, owner: &[u8]) -> bool {

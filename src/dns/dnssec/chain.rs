@@ -59,7 +59,11 @@ impl<R: Resolve, S: DnsStore> DnssecTraverser<R, S> {
         qtype: RecordType,
         response_wire: &[u8],
     ) -> DnssecChainData {
-        let names = answer_cut_candidates(qname, qtype, response_wire);
+        let mut names = answer_cut_candidates(qname, qtype, response_wire);
+        // Every candidate costs an upstream DS query, and a client picks how
+        // many labels its query name has. Names past the limit get no chain
+        // data, which leaves their answers Indeterminate.
+        names.truncate(MAX_CUT_CANDIDATES);
 
         let ds_futs = names.iter().map(|name| async move {
             let wire = self.fetch(name, RecordType::DS).await?;
@@ -120,6 +124,10 @@ impl<R: Resolve, S: DnsStore> DnssecTraverser<R, S> {
         Some(bytes)
     }
 }
+
+/// The most DS lookups one answer may trigger. It fits a reverse lookup in
+/// `ip6.arpa`, the deepest name in common use at 34 labels below the root.
+const MAX_CUT_CANDIDATES: usize = 40;
 
 /// TTL used when the upstream response's own TTL cannot be parsed.
 const FALLBACK_TTL_SECS: u32 = 3600;
@@ -513,6 +521,19 @@ mod tests {
             chain.dnskey_wires.contains_key("."),
             "root DNSKEY must be fetched"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_chain_limits_ds_lookups_for_deep_names() {
+        let store = Arc::new(DnsStoreMemory::<RealClock>::new());
+        let resolver = FakeResolver::instant(b"unparseable".to_vec());
+        let traverser = DnssecTraverser::new(Arc::clone(&resolver) as Arc<_>, Arc::clone(&store));
+        let qname = format!("{}example.com", "a.".repeat(60));
+
+        let chain = traverser.fetch_chain(&qname, RecordType::A, &[]).await;
+
+        assert_eq!(chain.ds_wires.len(), MAX_CUT_CANDIDATES);
+        assert!(chain.ds_wires.contains_key("com"));
     }
 
     #[tokio::test]
