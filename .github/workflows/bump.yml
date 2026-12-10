@@ -8,8 +8,9 @@ on:
         required: true
         type: string
 
+# GITHUB_TOKEN only needs to read; the push uses the deploy key below.
 permissions:
-  contents: write
+  contents: read
 
 # Serialize bumps on the same branch so two runs can't race on the commit/push.
 concurrency:
@@ -20,7 +21,14 @@ concurrency:
 #   validate the version input and normalize it to bare X.Y.Z form
 #   -> fail early if that tag already exists
 #   -> write the version into Cargo.toml and Cargo.lock
-#   -> commit the bump and push a vX.Y.Z tag
+#   -> commit the bump and push it with a vX.Y.Z tag
+#
+# The push goes straight to the protected branch over SSH with a deploy key,
+# because deploy keys are on the branch ruleset's bypass list. GITHUB_TOKEN
+# cannot be added to that list, so it cannot push here.
+#
+# Requires the WRITE_DEPLOY_KEY secret holding the private half of a deploy
+# key registered on this repository with write access.
 #
 # The Release workflow is not triggered automatically; run it separately via
 # workflow_dispatch, selecting the tag this workflow just pushed.
@@ -30,7 +38,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # checkout keeps the key in the SSH config, so the later push
+      # authenticates with the deploy key.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ssh-key: ${{ secrets.WRITE_DEPLOY_KEY }}
 
       # Accept both "v0.0.0" and "0.0.0"; anything else fails the workflow.
       - name: Validate and normalize version
