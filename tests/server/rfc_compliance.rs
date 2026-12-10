@@ -17,6 +17,7 @@
 //! - dns_rfc1035_message_format   -- QDCOUNT, QR rejection, opcode, echoed question (§4.1)
 //! - dns_rfc1035_udp_message_size -- 512-byte limit, TC bit, EDNS size override (§4.2.1)
 //! - dns_rfc1035_nxdomain_behavior -- NXDOMAIN semantics (§4.3.1)
+//! - dns_rfc1035_query_class: classes other than IN are not answered from IN data (§3.2.4)
 //!
 //! ### RFC 1123
 //! - dns_rfc1123_hostname_requirements -- digit/underscore labels (§2.1)
@@ -188,3 +189,6 @@ mod dnssec_rfc9904_algorithm_support;
 
 #[path = "rfc_compliance/dns_rfc9520_failure_caching.rs"]
 mod dns_rfc9520_failure_caching;
+
+#[path = "rfc_compliance/dns_rfc1035_query_class.rs"]
+mod dns_rfc1035_query_class;

@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::dns::dns_message::{
-    DnsMessage, DnsQuestion, MAX_TTL, RecordType, ResponseCode, wire::RawDnsWire,
+    DnsMessage, DnsQuestion, MAX_TTL, RecordClass, RecordType, ResponseCode, wire::RawDnsWire,
 };
 use crate::dns::dnssec::ValidationState;
 
@@ -105,6 +105,17 @@ pub fn write_upstream_to_cache<S: DnsStore>(
                 .collect::<Vec<_>>()
                 .join(","),
         });
+    }
+
+    // The store is keyed by name and type alone and serves class IN queries
+    // only, so an answer in any other class is passed to the client but never
+    // written where an IN query would find it.
+    if msg
+        .questions
+        .iter()
+        .any(|q| q.record_class != RecordClass::IN)
+    {
+        return Ok(());
     }
 
     // Reject responses where answer records have names outside the queried name
@@ -665,6 +676,36 @@ mod tests {
         clock.set(u64::from(MAX_NEGATIVE_RETENTION_SECS) * 1_000);
         assert!(matches!(
             store.lookup(name, RecordType::A),
+            LookupResult::Miss
+        ));
+    }
+
+    #[test]
+    fn answer_in_another_class_is_not_cached() {
+        let store = DnsStoreMemory::new();
+        let mut upstream = DnsMessage::from_bytes(&build_positive_response(
+            "chaos.example.com",
+            RecordType::A,
+            &[1, 2, 3, 4],
+        ))
+        .unwrap();
+        upstream.questions[0].record_class = RecordClass::CH;
+        upstream.answers[0].record_class = RecordClass::CH;
+        let mut questions = make_query_questions("chaos.example.com", RecordType::A);
+        questions[0].record_class = RecordClass::CH;
+
+        write_upstream_to_cache(
+            &store,
+            &upstream.to_bytes(),
+            &questions,
+            ValidationState::Indeterminate,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            store.lookup("chaos.example.com", RecordType::A),
             LookupResult::Miss
         ));
     }

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::dns::dns_message::wire::RawDnsWire;
-use crate::dns::dns_message::{DnsMessage, Opcode, RecordType, ResponseCode};
+use crate::dns::dns_message::{DnsMessage, Opcode, RecordClass, RecordType, ResponseCode};
 use crate::dns::dnssec::ValidationState;
 use crate::dns::resolver::{NoopResolver, Resolve};
 use crate::server::dns_metrics::{
@@ -281,6 +281,18 @@ impl<R: Resolve> QueryHandler<R> {
             .count();
         if opt_count > 1 {
             return Err(ResponseCode::FormatError);
+        }
+
+        // This server holds only class IN data. Without a resolver to pass the
+        // query on to, any other class is refused rather than answered from IN
+        // data or denied as if the name did not exist.
+        if self.resolver.is_none()
+            && request
+                .questions
+                .iter()
+                .any(|q| q.record_class != RecordClass::IN)
+        {
+            return Err(ResponseCode::Refused);
         }
 
         // Reject zone-transfer queries; AXFR/IXFR span multiple TCP messages.
