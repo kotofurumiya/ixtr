@@ -90,6 +90,9 @@ struct ServerOptsConfig {
     tcp_budget: usize,
     /// Number of dedicated `send_to` worker tasks shared across all UDP workers.
     udp_send_workers: usize,
+    /// Maximum UDP queries processed at once off the receive loop, across all
+    /// UDP workers.
+    udp_concurrent_max: usize,
 }
 
 // Convenience impl using default type parameters.
@@ -135,6 +138,7 @@ impl IxtrServerOpts {
                 n_workers: n,
                 tcp_budget: (config.tcp.max_connections / n).max(1),
                 udp_send_workers: config.udp.send_workers,
+                udp_concurrent_max: config.udp.concurrent_max,
             },
         }
     }
@@ -246,6 +250,9 @@ pub struct IxtrServer<C: Clock = RealClock> {
     tcp_budget: usize,
     /// Number of dedicated `send_to` worker tasks shared across all UDP workers.
     udp_send_workers: usize,
+    /// Maximum UDP queries processed at once off the receive loop, across all
+    /// UDP workers.
+    udp_concurrent_max: usize,
 }
 
 impl<C: Clock> Clone for IxtrServer<C> {
@@ -261,6 +268,7 @@ impl<C: Clock> Clone for IxtrServer<C> {
             n_workers: self.n_workers,
             tcp_budget: self.tcp_budget,
             udp_send_workers: self.udp_send_workers,
+            udp_concurrent_max: self.udp_concurrent_max,
         }
     }
 }
@@ -320,6 +328,7 @@ impl<C: Clock> IxtrServer<C> {
             n_workers: opts.config.n_workers,
             tcp_budget: opts.config.tcp_budget,
             udp_send_workers: opts.config.udp_send_workers,
+            udp_concurrent_max: opts.config.udp_concurrent_max,
         }
     }
 
@@ -418,6 +427,8 @@ impl<C: Clock> IxtrServer<C> {
             .unzip();
         let send_txs = Arc::new(send_txs);
 
+        let udp_in_flight = Arc::new(tokio::sync::Semaphore::new(self.udp_concurrent_max));
+
         let mut set = JoinSet::new();
         for rx in send_rxs {
             set.spawn(udp_send_worker(rx, shared_sender.clone()));
@@ -430,6 +441,7 @@ impl<C: Clock> IxtrServer<C> {
                     rate_limiter: Arc::clone(&self.rate_limiter),
                     read_timeout: self.udp_read_timeout,
                     send_txs: Arc::clone(&send_txs),
+                    in_flight: Arc::clone(&udp_in_flight),
                     ctx: Arc::clone(&self.ctx),
                 }
                 .serve(shutdown.clone()),

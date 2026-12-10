@@ -171,6 +171,8 @@ pub enum DroppedReason {
     RateLimitedTruncated,
     /// The rate limiter's source table was full, so a new source was refused.
     RateLimiterFull,
+    /// The server was already processing as many UDP queries as it allows.
+    Overloaded,
 }
 
 impl DroppedReason {
@@ -192,6 +194,7 @@ pub fn dns_query_dropped_attrs(reason: DroppedReason) -> MetricAttributes {
         DroppedReason::RateLimited => &[("reason", "rate_limited")],
         DroppedReason::RateLimitedTruncated => &[("reason", "rate_limited_truncated")],
         DroppedReason::RateLimiterFull => &[("reason", "rate_limiter_full")],
+        DroppedReason::Overloaded => &[("reason", "overloaded")],
     }
 }
 
