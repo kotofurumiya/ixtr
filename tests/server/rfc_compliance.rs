@@ -65,6 +65,9 @@
 //! ### RFC 8482
 //! - any_rfc8482_query            -- QTYPE=ANY minimal response
 //!
+//! ### RFC 9520
+//! - dns_rfc9520_failure_caching: resolution failure caching (§3.2)
+//!
 //! ### RFC 9904
 //! - dnssec_rfc9904_algorithm_support: MUST/RECOMMENDED/MUST-NOT algorithm table (§3)
 //!
@@ -182,3 +185,6 @@ mod priming_rfc9609_root_hints;
 
 #[path = "rfc_compliance/dnssec_rfc9904_algorithm_support.rs"]
 mod dnssec_rfc9904_algorithm_support;
+
+#[path = "rfc_compliance/dns_rfc9520_failure_caching.rs"]
+mod dns_rfc9520_failure_caching;

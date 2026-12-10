@@ -1,6 +1,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -34,6 +35,8 @@ pub enum ForwardingResolverError {
     },
     #[error("coalesced upstream failed")]
     Coalesced,
+    #[error("upstream query failed recently and is not retried yet")]
+    RecentlyFailed,
 }
 
 /// Forwards DNS queries to a prioritized list of upstream resolvers.
@@ -72,7 +75,22 @@ impl ForwardingResolver {
         Self {
             upstreams,
             transport: DnsTransport::new(effective),
-            inflight: Arc::new(InflightTracker::new()),
+            inflight: Arc::new(InflightTracker::default()),
+        }
+    }
+
+    /// Sets how long each upstream exchange waits for a reply.
+    pub fn with_upstream_timeout(mut self, timeout: Duration) -> Self {
+        self.transport.timeout = timeout;
+        self
+    }
+
+    /// Sets how long a query that failed at every upstream is answered with
+    /// SERVFAIL without being sent upstream again (RFC 9520 §3.2).
+    pub fn with_failure_ttl(self, failure_ttl: Duration) -> Self {
+        Self {
+            inflight: Arc::new(InflightTracker::new(failure_ttl)),
+            ..self
         }
     }
 
@@ -112,6 +130,7 @@ impl ForwardingResolver {
                 Ok(Some(resp)) => Ok((*resp).clone()),
                 _ => Err(ForwardingResolverError::Coalesced),
             },
+            CoalesceRole::RecentlyFailed => Err(ForwardingResolverError::RecentlyFailed),
         }
     }
 }

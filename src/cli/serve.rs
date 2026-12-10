@@ -139,7 +139,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 store
             });
         Some(Arc::new(Resolver::Iterative(
-            IterativeResolver::new(pool).with_roots(store),
+            IterativeResolver::new(pool)
+                .with_roots(store)
+                .with_upstream_timeout(config.resolver.upstream_timeout())
+                .with_failure_ttl(config.resolver.failure_ttl()),
         )))
     } else {
         None

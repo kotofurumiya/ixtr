@@ -12,7 +12,8 @@ use tokio::time::{Instant, timeout, timeout_at};
 use crate::dns::dns_message::wire::RawDnsWire;
 use crate::utils::container::Pool;
 
-const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time to wait for an upstream reply when no other timeout is configured.
+pub(crate) const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 /// Initial receive buffer covering the vast majority of DNS responses.
 const INITIAL_BUF_SIZE: usize = 4096;
 /// Maximum DNS message size per RFC 1035 §2.3.4; used as fallback buffer.
@@ -34,12 +35,16 @@ thread_local! {
 #[derive(Clone, Copy)]
 pub(crate) struct DnsTransport {
     pub(crate) pool_size_per_thread: usize,
+    /// How long one exchange waits for each upstream reply, and for each step
+    /// of a TCP exchange.
+    pub(crate) timeout: Duration,
 }
 
 impl DnsTransport {
     pub fn new(pool_size_per_thread: usize) -> Self {
         Self {
             pool_size_per_thread,
+            timeout: DEFAULT_UPSTREAM_TIMEOUT,
         }
     }
 
@@ -84,7 +89,7 @@ impl DnsTransport {
             return Err(e);
         }
 
-        let buf = match Self::recv_reply(sock, INITIAL_BUF_SIZE, &fwd_txid).await {
+        let buf = match Self::recv_reply(sock, INITIAL_BUF_SIZE, &fwd_txid, self.timeout).await {
             Ok(buf) => buf,
             Err(e) => {
                 if e.kind() != io::ErrorKind::TimedOut {
@@ -100,7 +105,7 @@ impl DnsTransport {
                 guard.invalidate();
                 return Err(e);
             }
-            match Self::recv_reply(sock, MAX_BUF_SIZE, &fwd_txid).await {
+            match Self::recv_reply(sock, MAX_BUF_SIZE, &fwd_txid, self.timeout).await {
                 Ok(buf) => buf,
                 Err(e) => {
                     if e.kind() != io::ErrorKind::TimedOut {
@@ -118,7 +123,7 @@ impl DnsTransport {
 
         // TC=1: upstream UDP response is truncated; retry over TCP to get full response.
         if wire.as_ref()[2] & 0b0000_0010 != 0 {
-            return Self::exchange_tcp(request, target, &orig_txid).await;
+            return Self::exchange_tcp(request, target, &orig_txid, self.timeout).await;
         }
 
         Ok(wire.into_bytes())
@@ -131,16 +136,17 @@ impl DnsTransport {
     /// out, or whose exchange was cancelled after losing an upstream race) never
     /// fails the current query. A mismatched TXID is never accepted.
     ///
-    /// Fails with `ErrorKind::TimedOut` once `FORWARD_TIMEOUT` elapses without a
-    /// matching reply; any other error comes from the socket itself.
+    /// Fails with `ErrorKind::TimedOut` once `wait` elapses without a matching
+    /// reply; any other error comes from the socket itself.
     async fn recv_reply(
         sock: &UdpSocket,
         buf_size: usize,
         fwd_txid: &[u8; 2],
+        wait: Duration,
     ) -> io::Result<Vec<u8>> {
         // Fixed when the wait starts so a stream of stray datagrams cannot
         // extend it.
-        let deadline = Instant::now() + FORWARD_TIMEOUT;
+        let deadline = Instant::now() + wait;
         let mut buf = vec![0u8; buf_size];
         loop {
             let n = match timeout_at(deadline, sock.recv(&mut buf)).await {
@@ -164,13 +170,14 @@ impl DnsTransport {
         request: &[u8],
         target: SocketAddr,
         orig_txid: &[u8; 2],
+        wait: Duration,
     ) -> io::Result<Vec<u8>> {
         // Fresh TXID for TCP to avoid collision with the earlier UDP exchange.
         let fwd_txid: [u8; 2] = rand::random();
         let mut fwd_req = request.to_vec();
         fwd_req[0..2].copy_from_slice(&fwd_txid);
 
-        let mut stream = match timeout(FORWARD_TIMEOUT, TcpStream::connect(target)).await {
+        let mut stream = match timeout(wait, TcpStream::connect(target)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => return Err(e),
             Err(_) => {
@@ -186,7 +193,7 @@ impl DnsTransport {
         stream.write_all(&fwd_req).await?;
 
         let mut len_buf = [0u8; 2];
-        match timeout(FORWARD_TIMEOUT, stream.read_exact(&mut len_buf)).await {
+        match timeout(wait, stream.read_exact(&mut len_buf)).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => return Err(e),
             Err(_) => {
@@ -205,7 +212,7 @@ impl DnsTransport {
         }
 
         let mut buf = vec![0u8; resp_len];
-        match timeout(FORWARD_TIMEOUT, stream.read_exact(&mut buf)).await {
+        match timeout(wait, stream.read_exact(&mut buf)).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => return Err(e),
             Err(_) => {
@@ -311,9 +318,10 @@ mod tests {
             .await
             .unwrap();
 
-        let resp = DnsTransport::recv_reply(&client, INITIAL_BUF_SIZE, &txid)
-            .await
-            .unwrap();
+        let resp =
+            DnsTransport::recv_reply(&client, INITIAL_BUF_SIZE, &txid, DEFAULT_UPSTREAM_TIMEOUT)
+                .await
+                .unwrap();
 
         assert_eq!(&resp[0..2], &txid);
         assert_eq!(resp.last(), Some(&2), "the matching reply is accepted");
@@ -393,5 +401,43 @@ mod tests {
         server.await.unwrap();
 
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    // A datagram carrying the pending TXID but too short to hold a DNS header
+    // fails the exchange at once rather than holding it until the timeout.
+    // Real time: a paused clock would advance to the timeout while the reply
+    // is still in the socket.
+    #[tokio::test]
+    async fn exchange_fails_at_once_on_undersized_reply() {
+        let (upstream, addr) = fake_upstream().await;
+        let transport = DnsTransport::new(1);
+
+        let server = tokio::spawn(async move {
+            let mut query = [0u8; 512];
+            let (_, peer) = upstream.recv_from(&mut query).await.unwrap();
+            upstream.send_to(&query[..4], peer).await.unwrap();
+        });
+
+        let started = Instant::now();
+        let err = transport.exchange(&QUERY, addr).await.unwrap_err();
+        server.await.unwrap();
+
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(started.elapsed() < DEFAULT_UPSTREAM_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exchange_times_out_after_configured_wait() {
+        let (_upstream, addr) = fake_upstream().await;
+        let transport = DnsTransport {
+            timeout: Duration::from_millis(300),
+            ..DnsTransport::new(1)
+        };
+
+        let started = Instant::now();
+        let err = transport.exchange(&QUERY, addr).await.unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(started.elapsed(), Duration::from_millis(300));
     }
 }
