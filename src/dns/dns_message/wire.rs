@@ -614,19 +614,13 @@ impl RawDnsWire {
         self.buffer = msg.to_bytes().into_boxed_slice();
     }
 
-    /// Extracts the negative TTL from the SOA record in the Authority section.
+    /// Returns how long a negative answer may be cached, taken from the SOA
+    /// record in the Authority section as the smaller of its TTL and MINIMUM
+    /// field (RFC 2308 §5).
     ///
-    /// Returns `fallback_ttl` when the Authority section contains no SOA record
-    /// or the message is malformed.
-    pub fn extract_negative_ttl(&self, fallback_ttl: u32) -> u32 {
-        self.find_soa_negative_ttl().unwrap_or(fallback_ttl)
-    }
-
-    /// Scans the Authority section for a SOA record and extracts the negative TTL.
-    ///
-    /// Returns `None` when the message is malformed or no SOA record is present.
-    /// All parsing is zero-allocation: names are skipped without decoding into strings.
-    fn find_soa_negative_ttl(&self) -> Option<u32> {
+    /// Returns `None` when the message is malformed or carries no SOA record;
+    /// such a negative answer should not be cached at all.
+    pub fn negative_ttl(&self) -> Option<u32> {
         let msg = &self.buffer;
         if msg.len() < 12 {
             return None;
@@ -1088,26 +1082,26 @@ mod tests {
     fn negative_ttl_uses_soa_ttl_when_lower() {
         // SOA TTL(60) < MINIMUM(300) → negative TTL must be 60.
         let wire = RawDnsWire::from(make_nxdomain_with_soa(60, 300));
-        assert_eq!(wire.extract_negative_ttl(999), 60);
+        assert_eq!(wire.negative_ttl(), Some(60));
     }
 
     #[test]
     fn negative_ttl_uses_minimum_when_lower() {
         // MINIMUM(60) < SOA TTL(300) → negative TTL must be 60.
         let wire = RawDnsWire::from(make_nxdomain_with_soa(300, 60));
-        assert_eq!(wire.extract_negative_ttl(999), 60);
+        assert_eq!(wire.negative_ttl(), Some(60));
     }
 
     #[test]
-    fn negative_ttl_returns_fallback_when_no_soa() {
+    fn negative_ttl_is_none_without_soa() {
         let wire = RawDnsWire::from(make_nxdomain_no_soa());
-        assert_eq!(wire.extract_negative_ttl(42), 42);
+        assert_eq!(wire.negative_ttl(), None);
     }
 
     #[test]
-    fn negative_ttl_returns_fallback_for_truncated_header() {
+    fn negative_ttl_is_none_for_truncated_header() {
         let wire = RawDnsWire::from(vec![0u8; 6]); // shorter than 12-byte header
-        assert_eq!(wire.extract_negative_ttl(30), 30);
+        assert_eq!(wire.negative_ttl(), None);
     }
 
     #[test]

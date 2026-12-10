@@ -14,9 +14,6 @@ use crate::dns::dnssec::ValidationState;
 
 use super::dns_store::{CacheUpdate, DnsStore};
 
-/// Fallback negative-cache TTL when the upstream Authority section has no SOA record.
-const DEFAULT_NEGATIVE_TTL: u32 = 60;
-
 /// Longest time a positive upstream answer stays in the cache. RFC 2181 §8
 /// lets an implementation cap received TTLs at a local maximum; one day keeps
 /// an answer with an inflated TTL from occupying the cache indefinitely.
@@ -62,7 +59,10 @@ impl fmt::Display for StoreWriteError {
 /// Parses an upstream response and writes cache entries via `store.update()`.
 ///
 /// Positive responses store wire bytes with the given `state`. Negative responses
-/// (NXDOMAIN / NODATA) are cached with the supplied state as well.
+/// (NXDOMAIN / NODATA) are cached with the supplied state as well, but only when
+/// their Authority section carries a SOA record (RFC 2308 §5). A NOERROR
+/// response whose Answer section has no data for the question counts as NODATA,
+/// whatever other records it carries.
 ///
 /// Returns `Err(StoreWriteError::QuestionMismatch)` when the upstream response's question
 /// section does not match `orig_questions`, or `Err(StoreWriteError::AnswerNameMismatch)`
@@ -156,18 +156,23 @@ pub fn write_upstream_to_cache<S: DnsStore>(
     let mut raw = RawDnsWire::from_bytes(msg.to_bytes());
     raw.clear_authentic_data();
     let wire = Arc::new(raw);
-    // Derive negative-cache retention from the SOA in the Authority section (RFC 2308 §5).
-    let neg_ttl = cache_negative_ttl_override.unwrap_or_else(|| {
-        retention_secs(
-            wire.extract_negative_ttl(DEFAULT_NEGATIVE_TTL),
-            MAX_NEGATIVE_RETENTION_SECS,
-        )
+    // RFC 2308 §5: a negative answer without a SOA in the Authority section
+    // gives no bound on how long it holds, so it is passed to the client but
+    // not cached. The operator override sets the retention of cacheable
+    // negative answers and does not make other ones cacheable.
+    let neg_ttl = wire.negative_ttl().map(|soa_ttl| {
+        cache_negative_ttl_override
+            .unwrap_or_else(|| retention_secs(soa_ttl, MAX_NEGATIVE_RETENTION_SECS))
     });
+    let answers_all = msg.questions.iter().all(|q| msg.answers_question(q));
 
     match msg.header.response_code {
         // NXDOMAIN: cache a name-level negative entry for each questioned domain.
         // Pass the upstream wire so Authority (NSEC/NSEC3 + SOA) is preserved for cache hits.
         ResponseCode::NameError => {
+            let Some(neg_ttl) = neg_ttl else {
+                return Ok(());
+            };
             for q in &msg.questions {
                 store.update(CacheUpdate::Nxdomain {
                     qname: q.name.to_string(),
@@ -178,13 +183,13 @@ pub fn write_upstream_to_cache<S: DnsStore>(
             }
         }
         // Positive response: store raw wire bytes keyed by (qname, qtype) with state.
-        ResponseCode::NoError if !msg.answers.is_empty() => {
+        ResponseCode::NoError if answers_all => {
             let min_ttl = cache_positive_ttl_override.unwrap_or_else(|| {
                 msg.answers
                     .iter()
                     .map(|r| retention_secs(r.ttl, MAX_POSITIVE_RETENTION_SECS))
                     .min()
-                    .unwrap_or(DEFAULT_NEGATIVE_TTL)
+                    .unwrap_or(0)
             });
             for q in &msg.questions {
                 store.update(CacheUpdate::Positive {
@@ -196,9 +201,13 @@ pub fn write_upstream_to_cache<S: DnsStore>(
                 });
             }
         }
-        // NODATA: NOERROR with no answers - cache a type-level negative entry,
-        // keeping the upstream wire for its NSEC/NSEC3 proof as NXDOMAIN does.
+        // NODATA: NOERROR with no data for the question. Cache a type-level
+        // negative entry, keeping the upstream wire for its NSEC/NSEC3 proof as
+        // NXDOMAIN does.
         ResponseCode::NoError => {
+            let Some(neg_ttl) = neg_ttl else {
+                return Ok(());
+            };
             for q in &msg.questions {
                 store.update(CacheUpdate::Nodata {
                     qname: q.name.to_string(),
@@ -257,6 +266,22 @@ mod tests {
         .to_bytes()
     }
 
+    /// SOA record for example.com whose own TTL and MINIMUM field are both
+    /// `ttl`, so a negative answer carrying it may be cached for `ttl` seconds.
+    fn soa_record(ttl: u32) -> DnsResourceRecord {
+        let mut rdata = vec![0x00u8, 0x00];
+        for field in [1, 3_600, 600, 86_400, ttl] {
+            rdata.extend_from_slice(&u32::to_be_bytes(field));
+        }
+        DnsResourceRecord::new(
+            Domain::new("example.com"),
+            RecordType::SOA,
+            RecordClass::IN,
+            ttl,
+            rdata,
+        )
+    }
+
     fn build_nxdomain_response(name: &str, qtype: RecordType) -> Vec<u8> {
         let domain = Domain::new(name);
         let question = DnsQuestion {
@@ -269,11 +294,12 @@ mod tests {
         header.query_response = true;
         header.question_count = 1;
         header.response_code = crate::dns::dns_message::ResponseCode::NameError;
+        header.authority_count = 1;
         DnsMessage {
             header,
             questions: vec![question],
             answers: vec![],
-            authority: vec![],
+            authority: vec![soa_record(60)],
             additional: vec![],
         }
         .to_bytes()
@@ -382,11 +408,12 @@ mod tests {
         let mut header = DnsHeader::new();
         header.query_response = true;
         header.question_count = 1;
+        header.authority_count = 1;
         DnsMessage {
             header,
             questions: vec![question],
             answers: vec![],
-            authority: vec![],
+            authority: vec![soa_record(60)],
             additional: vec![],
         }
         .to_bytes()
@@ -442,8 +469,7 @@ mod tests {
             max_entries: 1024,
         });
         let questions = make_query_questions("gone.example.com", RecordType::A);
-        // No SOA in Authority, so the fallback DEFAULT_NEGATIVE_TTL=60 would apply
-        // without an override.  We override to 5s.
+        // The SOA allows 60s without an override. We override to 5s.
         let upstream = build_nxdomain_response("gone.example.com", RecordType::A);
 
         write_upstream_to_cache(
@@ -466,14 +492,14 @@ mod tests {
             "NXDOMAIN must be live before override TTL elapses"
         );
 
-        // Expired at the override boundary, not at DEFAULT_NEGATIVE_TTL=60s.
+        // Expired at the override boundary, not at the SOA-derived 60s.
         clock.set(5_000);
         assert!(
             matches!(
                 store.lookup("gone.example.com", RecordType::A),
                 LookupResult::Miss
             ),
-            "NXDOMAIN must expire at override TTL, not at the fallback TTL"
+            "NXDOMAIN must expire at override TTL, not at the SOA-derived TTL"
         );
     }
 
@@ -518,7 +544,7 @@ mod tests {
     }
 
     // positive_ttl_override is set to 5s; negative responses must still use
-    // the DEFAULT_NEGATIVE_TTL (60s) because the overrides are independent.
+    // the SOA-derived TTL (60s) because the overrides are independent.
     #[test]
     fn positive_ttl_override_does_not_affect_negative_retention() {
         let clock = FakeClock::new(0);
@@ -539,7 +565,7 @@ mod tests {
         )
         .unwrap();
 
-        // Well past the positive override (5s) but before DEFAULT_NEGATIVE_TTL (60s).
+        // Well past the positive override (5s) but before the SOA-derived TTL (60s).
         clock.set(5_000);
         assert!(
             matches!(
@@ -651,21 +677,9 @@ mod tests {
         let name = "gone-long.example.com";
         let bytes = build_nxdomain_response(name, RecordType::A);
         let mut msg = DnsMessage::from_bytes(&bytes).unwrap();
-        // SOA with both its own TTL and MINIMUM at one week (RFC 2308 §5 takes
-        // the smaller of the two).
-        let week = 604_800u32;
-        let mut soa_rdata = vec![0x00u8, 0x00];
-        for field in [1, 3_600, 600, 86_400, week] {
-            soa_rdata.extend_from_slice(&u32::to_be_bytes(field));
-        }
-        msg.authority = vec![DnsResourceRecord::new(
-            Domain::new("example.com"),
-            RecordType::SOA,
-            RecordClass::IN,
-            week,
-            soa_rdata,
-        )];
-        msg.header.authority_count = 1;
+        // One week in both the SOA TTL and MINIMUM (RFC 2308 §5 takes the
+        // smaller of the two).
+        msg.authority = vec![soa_record(604_800)];
         let (store, clock) = cache_without_overrides(name, msg);
 
         clock.set(u64::from(MAX_NEGATIVE_RETENTION_SECS) * 1_000 - 1);
@@ -707,6 +721,96 @@ mod tests {
         assert!(matches!(
             store.lookup("chaos.example.com", RecordType::A),
             LookupResult::Miss
+        ));
+    }
+
+    /// Writes `upstream` for `name`/A on a fresh store and returns what a
+    /// lookup of `name`/A then finds.
+    fn lookup_after_write(name: &str, upstream: &DnsMessage) -> LookupResult {
+        let store = DnsStoreMemory::new();
+        write_upstream_to_cache(
+            &store,
+            &upstream.to_bytes(),
+            &make_query_questions(name, RecordType::A),
+            ValidationState::Indeterminate,
+            None,
+            Some(30),
+        )
+        .unwrap();
+        // The store keys entries by the name's presentation form, which is
+        // empty for the root.
+        store.lookup(&Domain::new(name).to_string(), RecordType::A)
+    }
+
+    // RFC 2308 §5: a negative answer without a SOA is not cached, even when
+    // the operator sets a negative TTL override.
+    #[test]
+    fn negative_answer_without_soa_is_not_cached() {
+        let name = "nosoa.example.com";
+        for bytes in [
+            build_nxdomain_response(name, RecordType::A),
+            build_nodata_response(name, RecordType::A),
+        ] {
+            let mut msg = DnsMessage::from_bytes(&bytes).unwrap();
+            msg.authority.clear();
+            msg.header.authority_count = 0;
+            assert!(matches!(lookup_after_write(name, &msg), LookupResult::Miss));
+        }
+    }
+
+    /// NOERROR answer to `.`/A whose Answer section holds only an RRSIG over
+    /// an A RRset it does not contain.
+    fn orphan_rrsig_response() -> DnsMessage {
+        let mut msg = DnsMessage::from_bytes(&build_nodata_response(".", RecordType::A)).unwrap();
+        let mut rrsig = vec![0x00, 0x01, 8, 0];
+        rrsig.extend_from_slice(&[0; 14]);
+        rrsig.push(0x00);
+        rrsig.extend_from_slice(&[0xAB; 64]);
+        msg.answers = vec![DnsResourceRecord::new(
+            Domain::new("."),
+            RecordType::RRSIG,
+            RecordClass::IN,
+            300,
+            rrsig,
+        )];
+        msg.header.answer_count = 1;
+        msg
+    }
+
+    // RFC 2308 §2.2: records in the Answer section that carry no data for the
+    // question leave the response a NODATA answer.
+    #[test]
+    fn answer_without_queried_type_is_cached_as_nodata() {
+        assert!(matches!(
+            lookup_after_write(".", &orphan_rrsig_response()),
+            LookupResult::Nodata { .. }
+        ));
+    }
+
+    #[test]
+    fn answer_without_queried_type_and_soa_is_not_cached() {
+        let mut msg = orphan_rrsig_response();
+        msg.authority.clear();
+        msg.header.authority_count = 0;
+        assert!(matches!(lookup_after_write(".", &msg), LookupResult::Miss));
+    }
+
+    #[test]
+    fn cname_answer_is_cached_as_positive() {
+        let name = "alias.example.com";
+        let mut msg =
+            DnsMessage::from_bytes(&build_positive_response(name, RecordType::A, &[1, 2, 3, 4]))
+                .unwrap();
+        msg.answers = vec![DnsResourceRecord::new(
+            Domain::new(name),
+            RecordType::CNAME,
+            RecordClass::IN,
+            300,
+            Domain::new("target.example.com").to_qname_full(),
+        )];
+        assert!(matches!(
+            lookup_after_write(name, &msg),
+            LookupResult::RawWire { .. }
         ));
     }
 }
