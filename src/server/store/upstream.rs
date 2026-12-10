@@ -161,13 +161,16 @@ pub fn write_upstream_to_cache<S: DnsStore>(
                 });
             }
         }
-        // NODATA: NOERROR with no answers - cache a type-level negative entry.
+        // NODATA: NOERROR with no answers - cache a type-level negative entry,
+        // keeping the upstream wire for its NSEC/NSEC3 proof as NXDOMAIN does.
         ResponseCode::NoError => {
             for q in &msg.questions {
                 store.update(CacheUpdate::Nodata {
                     qname: q.name.to_string(),
                     qtype: q.record_type,
+                    wire: Some(Arc::clone(&wire)),
                     ttl_secs: Some(neg_ttl),
+                    state,
                 });
             }
         }

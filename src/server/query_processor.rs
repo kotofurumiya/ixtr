@@ -288,7 +288,9 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
                     LogRecord::new(LogLevel::Debug, "DNSSEC chain fetch")
                         .field("qname", qname.clone())
                 });
-                traverser.fetch_chain(&qname, q.record_type).await
+                traverser
+                    .fetch_chain(&qname, q.record_type, response.as_ref())
+                    .await
             }
             None => DnssecChainData::default(),
         };
@@ -528,7 +530,12 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
         let authoritative_for_qname = zone.is_some() || !self.handler.has_resolver();
         if authoritative_for_qname && self.store.name_exists(&qname) {
             let soa = zone.as_deref().and_then(|z| self.zone_registry.soa_rr(z));
-            return LookupResult::Nodata { soa };
+            return LookupResult::Nodata {
+                wire: None,
+                validation_state: ValidationState::Indeterminate,
+                soa,
+                elapsed_secs: 0,
+            };
         }
 
         if let Some(zone) = &zone {
@@ -549,7 +556,12 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
         // they are answered here in every mode and never forwarded. An operator who
         // registers such a zone explicitly is served from it by the branch above.
         if is_locally_served(&qname) {
-            return LookupResult::Nodata { soa: None };
+            return LookupResult::Nodata {
+                wire: None,
+                validation_state: ValidationState::Indeterminate,
+                soa: None,
+                elapsed_secs: 0,
+            };
         }
 
         if self.handler.has_resolver() {

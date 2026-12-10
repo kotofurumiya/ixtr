@@ -4,6 +4,7 @@
 //! The higher-level trust-chain traversal lives in [`validator`].
 
 pub mod algorithm;
+mod alias;
 pub mod chain;
 pub mod dnskey;
 pub mod ds;
@@ -19,7 +20,6 @@ pub use chain::{DnssecChainData, DnssecTraverser};
 pub use dnskey::DnskeyRdata;
 pub use ds::verify_ds;
 pub use fake::FakeDnssecValidator;
-pub use nsec::{prove_nodata_nsec, prove_nxdomain_nsec};
 pub use rrsig::{RrsigData, verify_rrsig};
 pub use validator::{
     DnssecValidator, NoopDnssecValidator, StandardDnssecValidator, ValidationState,

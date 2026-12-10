@@ -66,7 +66,15 @@ enum CacheEntry {
         stored_at: u64,
     },
     /// NODATA: the name exists but has no records of the queried type (RFC 2308 §2.2).
-    Nodata { expires_at: Option<u64> },
+    ///
+    /// Like [`CacheEntry::Nxdomain`], the upstream wire is preserved so that cache
+    /// hits keep their denial-of-existence proof and validation state.
+    Nodata {
+        wire: Option<Arc<RawDnsWire>>,
+        state: ValidationState,
+        expires_at: Option<u64>,
+        stored_at: u64,
+    },
 }
 
 impl CacheEntry {
@@ -74,7 +82,7 @@ impl CacheEntry {
         let expires_at = match self {
             Self::Positive { expires_at, .. }
             | Self::Nxdomain { expires_at, .. }
-            | Self::Nodata { expires_at } => expires_at,
+            | Self::Nodata { expires_at, .. } => expires_at,
         };
         expires_at.is_some_and(|t| now_millis >= t)
     }
@@ -120,7 +128,17 @@ impl CacheEntry {
                 soa: None,
                 elapsed_secs: Self::elapsed_secs(*expires_at, *stored_at, now_millis),
             },
-            Self::Nodata { .. } => LookupResult::Nodata { soa: None },
+            Self::Nodata {
+                wire,
+                state,
+                expires_at,
+                stored_at,
+            } => LookupResult::Nodata {
+                wire: wire.clone(),
+                validation_state: *state,
+                soa: None,
+                elapsed_secs: Self::elapsed_secs(*expires_at, *stored_at, now_millis),
+            },
         }
     }
 }
@@ -162,9 +180,13 @@ pub enum LookupResult {
         elapsed_secs: u32,
     },
     /// Negatively cached NODATA: the name exists but has no records of this type (RFC 2308 §2.2).
+    ///
+    /// The fields mean the same as in [`LookupResult::Nxdomain`].
     Nodata {
-        /// See [`LookupResult::Nxdomain::soa`].
+        wire: Option<Arc<RawDnsWire>>,
+        validation_state: ValidationState,
         soa: Option<DnsResourceRecord>,
+        elapsed_secs: u32,
     },
     /// No cache entry; the caller must query upstream.
     Miss,
@@ -498,11 +520,21 @@ impl<C: Clock> DnsCacheMemory<C> {
         });
     }
 
-    pub fn store_nodata(&self, qname: &str, qtype: RecordType, ttl_secs: Option<u32>) {
+    pub fn store_nodata(
+        &self,
+        qname: &str,
+        qtype: RecordType,
+        ttl_secs: Option<u32>,
+        wire: Option<Arc<RawDnsWire>>,
+        state: ValidationState,
+    ) {
         let name_key = Self::make_name_key(qname);
         let qt = qtype.to_u16();
         let entry = CacheEntry::Nodata {
+            wire,
+            state,
             expires_at: self.expiry_for(ttl_secs),
+            stored_at: self.clock.now_unix_millis(),
         };
         let max = self.max_entries;
         let rejected = &self.insert_rejected;
@@ -671,7 +703,13 @@ mod tests {
     #[test]
     fn nodata_hit_for_specific_type() {
         let cache = make_cache(100);
-        cache.store_nodata("example.com", RecordType::AAAA, Some(60));
+        cache.store_nodata(
+            "example.com",
+            RecordType::AAAA,
+            Some(60),
+            None,
+            ValidationState::Indeterminate,
+        );
         assert!(matches!(
             cache.lookup("example.com", RecordType::AAAA),
             LookupResult::Nodata { .. }
@@ -681,7 +719,13 @@ mod tests {
     #[test]
     fn nodata_does_not_affect_other_types() {
         let cache = make_cache(100);
-        cache.store_nodata("example.com", RecordType::AAAA, Some(60));
+        cache.store_nodata(
+            "example.com",
+            RecordType::AAAA,
+            Some(60),
+            None,
+            ValidationState::Indeterminate,
+        );
         // A records are not covered by the AAAA NODATA entry.
         assert!(matches!(
             cache.lookup("example.com", RecordType::A),
@@ -1011,7 +1055,13 @@ mod tests {
     #[test]
     fn name_exists_true_when_nodata_entry_present() {
         let cache = make_cache(100);
-        cache.store_nodata("example.com", RecordType::AAAA, Some(300));
+        cache.store_nodata(
+            "example.com",
+            RecordType::AAAA,
+            Some(300),
+            None,
+            ValidationState::Indeterminate,
+        );
         assert!(
             cache.name_exists("example.com"),
             "NODATA entry counts as name existing"
@@ -1071,7 +1121,13 @@ mod tests {
             None,
             ValidationState::Indeterminate,
         );
-        cache.store_nodata("c.example.com", RecordType::AAAA, Some(60));
+        cache.store_nodata(
+            "c.example.com",
+            RecordType::AAAA,
+            Some(60),
+            None,
+            ValidationState::Indeterminate,
+        );
 
         assert_eq!(cache.len(), 3);
         assert!(!cache.is_empty());

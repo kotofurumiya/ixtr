@@ -6,11 +6,10 @@
 //! no DS exists at a delegation ends it (RFC 4035 §5.4, RFC 5155 §8.5, §8.6).
 
 use crate::dns::dns_message::{DnsMessage, DnsResourceRecord, Domain, RecordType, ResponseCode};
-use crate::dns::dnssec::nsec::{
-    NsecRdata, bitmap_has_type, covers_name, is_strict_subdomain, names_equal, self_and_ancestors,
-};
-use crate::dns::dnssec::nsec3::{Nsec3Rdata, decode_hashed_label};
+use crate::dns::dnssec::ValidationState;
+use crate::dns::dnssec::nsec::{bitmap_has_type, is_strict_subdomain};
 
+use super::denial::{DenialRecords, NameProof};
 use super::zone_keys::{ZoneKeys, owned_by};
 
 /// What the parent zone's DS response says about one name below it.
@@ -23,8 +22,10 @@ pub(super) enum Delegation {
     Unsigned,
     /// A signed proof shows the name is inside the parent zone, not a cut.
     NoCut,
-    /// The response carries no verdict, such as an upstream failure or a name that
-    /// does not exist.
+    /// A signed proof shows the name does not exist, so neither it nor any name
+    /// below it can be a cut.
+    Nonexistent,
+    /// The response carries no verdict, such as an upstream failure.
     Unknown,
     /// The response claims a state the parent's signatures do not back up.
     Unproven,
@@ -39,10 +40,20 @@ impl Delegation {
         parent: &ZoneKeys,
         now: u32,
     ) -> Self {
-        if response.header.response_code != ResponseCode::NoError {
-            return Self::Unknown;
-        }
         let name = Domain::new(name).to_canonical_wire();
+        let denial = DenialRecords::collect(&response.authority, parent, now);
+        match response.header.response_code {
+            ResponseCode::NoError => {}
+            ResponseCode::NameError => {
+                return match denial.nxdomain(&name) {
+                    ValidationState::Secure => Self::Nonexistent,
+                    // An Opt-Out span may hide an unsigned delegation above `name`.
+                    ValidationState::Insecure => Self::Unsigned,
+                    _ => Self::Unproven,
+                };
+            }
+            _ => return Self::Unknown,
+        }
 
         let ds_rdata: Vec<Vec<u8>> = response
             .answers
@@ -61,11 +72,23 @@ impl Delegation {
         if is_signed_alias(&name, &response.answers, parent, now) {
             return Self::NoCut;
         }
-        nsec_proof(&name, &response.authority, parent, now)
-            .or_else(|| nsec3_proof(&name, &response.authority, parent, now))
-            .unwrap_or(Self::Unproven)
+        match denial.prove(&name) {
+            Some(NameProof::Owner(bitmap)) => Self::from_type_bitmap(bitmap),
+            Some(NameProof::EmptyNonTerminal) => Self::NoCut,
+            // RFC 5155 §8.6: an Opt-Out span over the name leaves room for an
+            // unsigned delegation there.
+            Some(NameProof::OptOut) => Self::Unsigned,
+            // A name that does not exist can still answer through a wildcard,
+            // which owns no DS and so is no cut; otherwise the NOERROR answer
+            // contradicts the records.
+            Some(NameProof::Absent { .. })
+                if denial.nodata(&name, RecordType::DS) == ValidationState::Secure =>
+            {
+                Self::NoCut
+            }
+            Some(NameProof::Absent { .. }) | None => Self::Unproven,
+        }
     }
-
     /// Reads the type bitmap of a denial record that matches the DS owner name.
     fn from_type_bitmap(bitmap: &[u8]) -> Self {
         let has = |rtype: RecordType| bitmap_has_type(bitmap, rtype.to_u16());
@@ -98,99 +121,4 @@ fn is_signed_alias(
         .filter(|owner| is_strict_subdomain(name, owner))
         .any(|owner| parent.verify_rrset(answers, &owner, RecordType::DNAME, now));
     cname || dname
-}
-
-/// Looks for a signed NSEC record that settles the delegation status of `name`.
-fn nsec_proof(
-    name: &[u8],
-    authority: &[DnsResourceRecord],
-    parent: &ZoneKeys,
-    now: u32,
-) -> Option<Delegation> {
-    authority
-        .iter()
-        .filter(|rr| rr.record_type == RecordType::NSEC)
-        .find_map(|rr| {
-            let owner = rr.name.to_canonical_wire();
-            let nsec = NsecRdata::from_bytes(&rr.rdata)?;
-            if !parent.verify_rrset(authority, &owner, RecordType::NSEC, now) {
-                return None;
-            }
-            if names_equal(&owner, name) {
-                return Some(Delegation::from_type_bitmap(nsec.type_bitmap));
-            }
-            // An NSEC that skips over `name` to one of its descendants shows that
-            // `name` is an empty non-terminal, which cannot be a delegation.
-            (covers_name(&owner, nsec.next_name, name) && is_strict_subdomain(nsec.next_name, name))
-                .then_some(Delegation::NoCut)
-        })
-}
-
-/// An NSEC3 record from the parent zone whose signature has been checked.
-struct VerifiedNsec3<'a> {
-    hashed_owner: Vec<u8>,
-    rdata: Nsec3Rdata<'a>,
-}
-
-/// Looks for signed NSEC3 records that settle the delegation status of `name`.
-///
-/// Either an NSEC3 matches `name` and its bitmap decides, or the closest provable
-/// encloser proof (RFC 5155 §8.3) shows the next closer name is covered by an
-/// Opt-Out NSEC3, which leaves `name` an unsigned delegation (RFC 5155 §8.6).
-fn nsec3_proof(
-    name: &[u8],
-    authority: &[DnsResourceRecord],
-    parent: &ZoneKeys,
-    now: u32,
-) -> Option<Delegation> {
-    let records: Vec<VerifiedNsec3<'_>> = authority
-        .iter()
-        .filter(|rr| rr.record_type == RecordType::NSEC3)
-        .filter_map(|rr| {
-            let owner = rr.name.to_canonical_wire();
-            // An NSEC3 owner is exactly one hash label directly under the zone apex.
-            let (&label_len, rest) = owner.split_first()?;
-            let (label, apex) = rest.split_at_checked(label_len as usize)?;
-            if !names_equal(apex, parent.zone()) {
-                return None;
-            }
-            let hashed_owner = decode_hashed_label(label)?;
-            let rdata = Nsec3Rdata::from_bytes(&rr.rdata)?;
-            parent
-                .verify_rrset(authority, &owner, RecordType::NSEC3, now)
-                .then_some(VerifiedNsec3 {
-                    hashed_owner,
-                    rdata,
-                })
-        })
-        .collect();
-    if records.is_empty() {
-        return None;
-    }
-    let matching = |n: &[u8]| records.iter().find(|r| r.rdata.matches(&r.hashed_owner, n));
-
-    if let Some(r) = matching(name) {
-        return Some(Delegation::from_type_bitmap(r.rdata.type_bitmap));
-    }
-
-    // Walk up from `name` to the apex, keeping the previous step as the next
-    // closer name of whichever ancestor turns out to be the closest encloser.
-    let mut next_closer = name;
-    for encloser in self_and_ancestors(name).skip(1) {
-        if matching(encloser).is_some() {
-            let opt_out_covered = records
-                .iter()
-                .any(|r| r.rdata.opt_out() && r.rdata.covers(&r.hashed_owner, next_closer));
-            return Some(if opt_out_covered {
-                Delegation::Unsigned
-            } else {
-                Delegation::Unproven
-            });
-        }
-        if names_equal(encloser, parent.zone()) {
-            break;
-        }
-        next_closer = encloser;
-    }
-    Some(Delegation::Unproven)
 }

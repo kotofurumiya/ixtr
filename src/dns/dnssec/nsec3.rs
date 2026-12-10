@@ -1,7 +1,5 @@
 use ring::digest;
 
-use super::nsec::bitmap_has_type;
-
 /// Computes the NSEC3 hash of a domain name (RFC 5155 §5).
 ///
 /// `owner_name_wire` must be the domain name in uncompressed wire format (lowercase).
@@ -34,49 +32,6 @@ pub fn nsec3_hash(
     }
 
     Some(hash)
-}
-
-/// Checks whether a set of NSEC3 records proves NXDOMAIN for `qname_wire`.
-///
-/// `nsec3_hashed_owners` are the base32hex-decoded hash values of the NSEC3 owners.
-/// `nsec3_next_hashes` are the Next Hashed Owner Name fields from the NSEC3 rdata.
-/// `algorithm`, `iterations`, `salt` are the NSEC3 parameters (must be consistent across records).
-///
-/// Returns `true` when at least one NSEC3 record covers the hash of `qname_wire`.
-pub fn prove_nxdomain_nsec3(
-    qname_wire: &[u8],
-    algorithm: u8,
-    iterations: u16,
-    salt: &[u8],
-    nsec3_hashed_owners: &[&[u8]],
-    nsec3_next_hashes: &[&[u8]],
-) -> bool {
-    let Some(qhash) = nsec3_hash(algorithm, iterations, salt, qname_wire) else {
-        return false;
-    };
-    if nsec3_hashed_owners.len() != nsec3_next_hashes.len() {
-        return false;
-    }
-    nsec3_hashed_owners
-        .iter()
-        .zip(nsec3_next_hashes.iter())
-        .any(|(owner, next)| hash_covers(&qhash, owner, next))
-}
-
-/// Checks whether a single NSEC3 record proves NODATA for `qname_wire` and `qtype`.
-pub fn prove_nodata_nsec3(
-    qname_wire: &[u8],
-    algorithm: u8,
-    iterations: u16,
-    salt: &[u8],
-    nsec3_hashed_owner: &[u8],
-    type_bitmap: &[u8],
-    qtype: u16,
-) -> bool {
-    let Some(qhash) = nsec3_hash(algorithm, iterations, salt, qname_wire) else {
-        return false;
-    };
-    qhash.as_slice() == nsec3_hashed_owner && !bitmap_has_type(type_bitmap, qtype)
 }
 
 /// The fields of NSEC3 rdata (RFC 5155 §3.2).

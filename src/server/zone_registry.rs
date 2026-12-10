@@ -421,7 +421,9 @@ impl ZoneRegistry {
         store.update(CacheUpdate::Nodata {
             qname: fqdn,
             qtype: rtype,
+            wire: None,
             ttl_secs: Some(DELETE_NODATA_TTL),
+            state: ValidationState::Indeterminate,
         });
         self.logger.log(
             LogRecord::new(LogLevel::Info, "record deleted")
