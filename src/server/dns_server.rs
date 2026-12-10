@@ -12,11 +12,12 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use crate::config::server_config::IxtrServerConfig;
+use crate::dns::dns_message::wire::RawDnsWire;
 use crate::dns::dnssec::{DnssecTraverser, NoopDnssecValidator, validator::DnssecValidator};
 use crate::dns::resolver::{Resolve, Resolver};
 use crate::server::context::AppContext;
 use crate::server::errors::IxtrError;
-use crate::server::protocol::{QueryHandler, RateLimiter, RequestContext, Transport};
+use crate::server::protocol::{QueryHandler, RateLimiter, RateVerdict, RequestContext, Transport};
 use crate::server::query_processor::{AnyQueryProcessor, QueryProcessor, QueryResult};
 use crate::server::store::{DnsStore, DnsStoreMemory};
 use crate::server::transport::listener::{DnsListener, TcpServer, UdpServer, udp_send_worker};
@@ -117,7 +118,8 @@ impl IxtrServerOpts {
                 store,
                 resolver,
                 validator: Arc::new(NoopDnssecValidator),
-                rate_limiter: RateLimiter::new(config.udp.rate_limit_per_sec),
+                rate_limiter: RateLimiter::new(config.udp.rate_limit_per_sec)
+                    .with_slip(config.udp.rate_limit_slip),
             },
             config: ServerOptsConfig {
                 address: config.udp.bind_address(),
@@ -344,9 +346,14 @@ impl<C: Clock> IxtrServer<C> {
 
     /// Processes one UDP datagram. Used by tests via `test_support::spawn_dispatch_loops`.
     pub async fn process_udp(&self, data: Vec<u8>, peer: SocketAddr) -> Option<Vec<u8>> {
-        // Drop datagrams from IPs that exceed the per-second query limit.
-        if self.rate_limiter.is_limited(peer.ip()) {
-            return None;
+        // Same rate limiting as the UDP listener: over the limit, drop the
+        // query or, for a slipped one, send an empty truncated reply.
+        match self.rate_limiter.check(peer.ip()) {
+            RateVerdict::Allow => {}
+            RateVerdict::Slip => {
+                return RawDnsWire::build_truncated_reply(&data).map(RawDnsWire::into_bytes);
+            }
+            RateVerdict::OverLimit | RateVerdict::TableFull => return None,
         }
         let req_ctx = RequestContext::from_peer(peer.to_string());
         match self
