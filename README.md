@@ -181,8 +181,8 @@ Compose.
 | `IXTR_DNS_RATE_LIMIT_IP_RPS` | `100` | Max queries per second per source IP; `0` disables rate limiting |
 | `IXTR_RESOLVER_MODE` | `off` | Resolution strategy: `off` (disabled), `forwarding` (delegate to upstream), or `iterative` (walk NS from root hints) |
 | `IXTR_RESOLVER_CACHE_ENABLE` | `true` | Cache resolver responses (positive and negative); applies to all resolver modes |
-| `IXTR_RESOLVER_CACHE_POSITIVE_TTL_SEC` | *(none)* | Override how long positive responses are retained in the resolver cache (seconds); unset uses the minimum TTL from the answer records. Does not affect TTL values returned to clients |
-| `IXTR_RESOLVER_CACHE_NEGATIVE_TTL_SEC` | *(none)* | Override how long negative responses (NXDOMAIN / NODATA) are retained in the resolver cache (seconds); unset derives retention from the SOA minimum TTL per RFC 2308. Does not affect TTL values returned to clients |
+| `IXTR_RESOLVER_CACHE_POSITIVE_TTL_SEC` | *(none)* | Override how long positive responses are retained in the resolver cache (seconds); unset uses the minimum TTL from the answer records, capped at 86400 (a TTL with the top bit set counts as 0, RFC 2181 §8). Does not affect TTL values returned to clients |
+| `IXTR_RESOLVER_CACHE_NEGATIVE_TTL_SEC` | *(none)* | Override how long negative responses (NXDOMAIN / NODATA) are retained in the resolver cache (seconds); unset derives retention from the SOA minimum TTL per RFC 2308, capped at 10800. Does not affect TTL values returned to clients |
 | `IXTR_RESOLVER_UPSTREAMS` | *(none)* | Comma-separated upstream resolvers, e.g. `"8.8.8.8,1.1.1.1:53"`; required when `IXTR_RESOLVER_MODE=forwarding`, ignored otherwise |
 | `IXTR_RESOLVER_SOCKET_POOL_PER_THREAD` | `8` | Upstream UDP sockets per thread (forwarding mode only) |
 | `IXTR_RESOLVER_SOCKET_POOL_MAX` | *(unlimited)* | Hard cap on total upstream sockets (forwarding mode only) |

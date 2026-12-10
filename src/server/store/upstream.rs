@@ -17,6 +17,28 @@ use super::dns_store::{CacheUpdate, DnsStore};
 /// Fallback negative-cache TTL when the upstream Authority section has no SOA record.
 const DEFAULT_NEGATIVE_TTL: u32 = 60;
 
+/// Longest time a positive upstream answer stays in the cache. RFC 2181 §8
+/// lets an implementation cap received TTLs at a local maximum; one day keeps
+/// an answer with an inflated TTL from occupying the cache indefinitely.
+const MAX_POSITIVE_RETENTION_SECS: u32 = 86_400;
+
+/// Longest time a negative upstream answer stays in the cache. RFC 2308 §5
+/// names one to three hours as a sensible maximum for negative caching.
+const MAX_NEGATIVE_RETENTION_SECS: u32 = 10_800;
+
+/// Returns how long, in seconds, to keep a record received with `ttl`.
+///
+/// A TTL with the most significant bit set counts as zero (RFC 2181 §8: the
+/// TTL is an unsigned value of at most 2^31 - 1), and any other TTL is capped
+/// at `max_secs`.
+fn retention_secs(ttl: u32, max_secs: u32) -> u32 {
+    if ttl > i32::MAX as u32 {
+        0
+    } else {
+        ttl.min(max_secs)
+    }
+}
+
 /// Error returned by [`write_upstream_to_cache`].
 #[derive(Debug)]
 pub enum StoreWriteError {
@@ -126,8 +148,12 @@ pub fn write_upstream_to_cache<S: DnsStore>(
     raw.clear_authentic_data();
     let wire = Arc::new(raw);
     // Derive negative-cache retention from the SOA in the Authority section (RFC 2308 §5).
-    let neg_ttl = cache_negative_ttl_override
-        .unwrap_or_else(|| wire.extract_negative_ttl(DEFAULT_NEGATIVE_TTL));
+    let neg_ttl = cache_negative_ttl_override.unwrap_or_else(|| {
+        retention_secs(
+            wire.extract_negative_ttl(DEFAULT_NEGATIVE_TTL),
+            MAX_NEGATIVE_RETENTION_SECS,
+        )
+    });
 
     match msg.header.response_code {
         // NXDOMAIN: cache a name-level negative entry for each questioned domain.
@@ -147,7 +173,7 @@ pub fn write_upstream_to_cache<S: DnsStore>(
             let min_ttl = cache_positive_ttl_override.unwrap_or_else(|| {
                 msg.answers
                     .iter()
-                    .map(|r| r.ttl)
+                    .map(|r| retention_secs(r.ttl, MAX_POSITIVE_RETENTION_SECS))
                     .min()
                     .unwrap_or(DEFAULT_NEGATIVE_TTL)
             });
@@ -547,5 +573,101 @@ mod tests {
             ),
             "positive entry must not be affected by the negative TTL override"
         );
+    }
+
+    /// Writes `upstream` for `name`/A with no overrides, on a store whose clock
+    /// starts at zero.
+    fn cache_without_overrides(
+        name: &str,
+        upstream: DnsMessage,
+    ) -> (DnsStoreMemory<FakeClock>, FakeClock) {
+        let clock = FakeClock::new(0);
+        let store = DnsStoreMemory::with_config(DnsStoreConfig {
+            clock: clock.clone(),
+            max_entries: 1024,
+        });
+        write_upstream_to_cache(
+            &store,
+            &upstream.to_bytes(),
+            &make_query_questions(name, RecordType::A),
+            ValidationState::Indeterminate,
+            None,
+            None,
+        )
+        .unwrap();
+        (store, clock)
+    }
+
+    fn positive_response_with_ttl(name: &str, ttl: u32) -> DnsMessage {
+        let bytes = build_positive_response(name, RecordType::A, &[1, 2, 3, 4]);
+        let mut msg = DnsMessage::from_bytes(&bytes).unwrap();
+        msg.answers[0].ttl = ttl;
+        msg
+    }
+
+    #[test]
+    fn positive_retention_is_capped_at_one_day() {
+        let (store, clock) = cache_without_overrides(
+            "long.example.com",
+            positive_response_with_ttl("long.example.com", 0x7FFF_FFFF),
+        );
+
+        clock.set(u64::from(MAX_POSITIVE_RETENTION_SECS) * 1_000 - 1);
+        assert!(matches!(
+            store.lookup("long.example.com", RecordType::A),
+            LookupResult::RawWire { .. }
+        ));
+        clock.set(u64::from(MAX_POSITIVE_RETENTION_SECS) * 1_000);
+        assert!(matches!(
+            store.lookup("long.example.com", RecordType::A),
+            LookupResult::Miss
+        ));
+    }
+
+    #[test]
+    fn positive_ttl_with_top_bit_set_is_not_retained() {
+        let (store, _clock) = cache_without_overrides(
+            "signbit.example.com",
+            positive_response_with_ttl("signbit.example.com", 0xFFFF_FFFF),
+        );
+
+        assert!(matches!(
+            store.lookup("signbit.example.com", RecordType::A),
+            LookupResult::Miss
+        ));
+    }
+
+    #[test]
+    fn negative_retention_is_capped_at_three_hours() {
+        let name = "gone-long.example.com";
+        let bytes = build_nxdomain_response(name, RecordType::A);
+        let mut msg = DnsMessage::from_bytes(&bytes).unwrap();
+        // SOA with both its own TTL and MINIMUM at one week (RFC 2308 §5 takes
+        // the smaller of the two).
+        let week = 604_800u32;
+        let mut soa_rdata = vec![0x00u8, 0x00];
+        for field in [1, 3_600, 600, 86_400, week] {
+            soa_rdata.extend_from_slice(&u32::to_be_bytes(field));
+        }
+        msg.authority = vec![DnsResourceRecord::new(
+            Domain::new("example.com"),
+            RecordType::SOA,
+            RecordClass::IN,
+            week,
+            soa_rdata,
+        )];
+        msg.header.authority_count = 1;
+        let (store, clock) = cache_without_overrides(name, msg);
+
+        clock.set(u64::from(MAX_NEGATIVE_RETENTION_SECS) * 1_000 - 1);
+        assert!(!matches!(
+            store.lookup(name, RecordType::A),
+            LookupResult::Miss
+        ));
+        clock.set(u64::from(MAX_NEGATIVE_RETENTION_SECS) * 1_000);
+        assert!(matches!(
+            store.lookup(name, RecordType::A),
+            LookupResult::Miss
+        ));
     }
 }
