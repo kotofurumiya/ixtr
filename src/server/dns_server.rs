@@ -390,44 +390,94 @@ impl<C: Clock> IxtrServer<C> {
 
     /// Binds all sockets and drives DNS listener tasks until `shutdown` signals `true`.
     ///
-    /// `bind_udp` / `bind_tcp` internally handle the Unix SO_REUSEPORT / non-Unix split,
-    /// so this method is platform-agnostic.
+    /// Panics if a socket cannot be bound.
     pub async fn serve(self, shutdown: watch::Receiver<bool>) {
-        use tokio::sync::mpsc;
-        use tokio::task::JoinSet;
-
-        let n = self.n_workers;
-        let n_send = self.udp_send_workers;
-
-        let (udp_transports, udp_addr) = bind_udp(&self.address, n)
+        self.bind()
             .await
-            .expect("failed to bind UDP sockets");
+            .expect("failed to bind DNS listeners")
+            .serve(shutdown)
+            .await;
+    }
 
+    /// Binds the UDP sockets and TCP listeners without serving yet.
+    ///
+    /// `bind_udp` / `bind_tcp` internally handle the Unix SO_REUSEPORT / non-Unix split,
+    /// so this method is platform-agnostic. Binding to port 0 picks a free
+    /// port, which [`BoundIxtrServer::udp_addr`] and
+    /// [`BoundIxtrServer::tcp_addr`] report.
+    pub async fn bind(self) -> Result<BoundIxtrServer<C>, IxtrError> {
+        let n = self.n_workers;
+        let (udp_transports, udp_addr) = bind_udp(&self.address, n).await?;
         self.ctx.logger.log(
             LogRecord::new(LogLevel::Info, "UDP listeners started")
                 .field("address", udp_addr.to_string())
                 .field("sockets", n as i64),
         );
 
-        let tcp_acceptors = bind_tcp(&self.address, n)
-            .await
-            .expect("failed to bind TCP listeners");
-
+        let tcp_acceptors = bind_tcp(&self.address, n).await?;
+        let tcp_addr = tcp_acceptors[0]
+            .local_addr()
+            .map_err(|e| IxtrError::BindFailed {
+                address: self.address.to_string(),
+                source: Box::new(e),
+            })?;
         self.ctx.logger.log(
             LogRecord::new(LogLevel::Info, "TCP listeners started")
-                .field("address", self.address.to_string())
+                .field("address", tcp_addr.to_string())
                 .field("listeners", n as i64),
         );
+
+        Ok(BoundIxtrServer {
+            server: self,
+            udp_transports,
+            udp_addr,
+            tcp_acceptors,
+            tcp_addr,
+        })
+    }
+}
+
+/// An [`IxtrServer`] whose sockets are bound but not yet served.
+pub struct BoundIxtrServer<C: Clock = RealClock> {
+    server: IxtrServer<C>,
+    udp_transports: Vec<UdpTransport>,
+    udp_addr: SocketAddr,
+    tcp_acceptors: Vec<TcpAcceptor>,
+    tcp_addr: SocketAddr,
+}
+
+impl<C: Clock> BoundIxtrServer<C> {
+    /// The address the UDP sockets are bound to.
+    pub fn udp_addr(&self) -> SocketAddr {
+        self.udp_addr
+    }
+
+    /// The address the TCP listeners are bound to.
+    pub fn tcp_addr(&self) -> SocketAddr {
+        self.tcp_addr
+    }
+
+    /// Drives DNS listener tasks until `shutdown` signals `true`.
+    pub async fn serve(self, shutdown: watch::Receiver<bool>) {
+        use tokio::sync::mpsc;
+        use tokio::task::JoinSet;
+
+        let BoundIxtrServer {
+            server,
+            udp_transports,
+            tcp_acceptors,
+            ..
+        } = self;
 
         // Build N send channels; all send workers share the first socket's sender.
         // For UDP, any socket can send responses: the OS routes by destination address.
         let shared_sender = udp_transports[0].sender();
-        let (send_txs, send_rxs): (Vec<_>, Vec<_>) = (0..n_send)
+        let (send_txs, send_rxs): (Vec<_>, Vec<_>) = (0..server.udp_send_workers)
             .map(|_| mpsc::unbounded_channel::<(Vec<u8>, SocketAddr)>())
             .unzip();
         let send_txs = Arc::new(send_txs);
 
-        let udp_in_flight = Arc::new(tokio::sync::Semaphore::new(self.udp_concurrent_max));
+        let udp_in_flight = Arc::new(tokio::sync::Semaphore::new(server.udp_concurrent_max));
 
         let mut set = JoinSet::new();
         for rx in send_rxs {
@@ -436,13 +486,13 @@ impl<C: Clock> IxtrServer<C> {
         for transport in udp_transports {
             set.spawn(
                 UdpServer {
-                    processor: Arc::clone(&self.processor),
+                    processor: Arc::clone(&server.processor),
                     transport,
-                    rate_limiter: Arc::clone(&self.rate_limiter),
-                    read_timeout: self.udp_read_timeout,
+                    rate_limiter: Arc::clone(&server.rate_limiter),
+                    read_timeout: server.udp_read_timeout,
                     send_txs: Arc::clone(&send_txs),
                     in_flight: Arc::clone(&udp_in_flight),
-                    ctx: Arc::clone(&self.ctx),
+                    ctx: Arc::clone(&server.ctx),
                 }
                 .serve(shutdown.clone()),
             );
@@ -450,13 +500,13 @@ impl<C: Clock> IxtrServer<C> {
         for acceptor in tcp_acceptors {
             set.spawn(
                 TcpServer {
-                    processor: Arc::clone(&self.processor),
+                    processor: Arc::clone(&server.processor),
                     acceptor,
-                    rate_limiter: Arc::clone(&self.rate_limiter),
-                    tcp_read_timeout: self.tcp_read_timeout,
-                    tcp_max_message_bytes: self.tcp_max_message_bytes,
-                    budget: self.tcp_budget,
-                    ctx: Arc::clone(&self.ctx),
+                    rate_limiter: Arc::clone(&server.rate_limiter),
+                    tcp_read_timeout: server.tcp_read_timeout,
+                    tcp_max_message_bytes: server.tcp_max_message_bytes,
+                    budget: server.tcp_budget,
+                    ctx: Arc::clone(&server.ctx),
                 }
                 .serve(shutdown.clone()),
             );

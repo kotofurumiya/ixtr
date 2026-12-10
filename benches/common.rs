@@ -112,68 +112,21 @@ pub fn start_udp_server(rt: &tokio::runtime::Runtime, server: IxtrServer) -> Soc
     udp_addr
 }
 
-/// Binds `n` SO_REUSEPORT UDP sockets and drives each with a receive loop that mirrors
-/// the production `udp_worker_unix` path: `process_udp_packet` inline, responses
-/// forwarded to a dedicated send worker via an unbounded channel.
+/// Binds and serves `server` through the production listener path
+/// ([`IxtrServer::serve`]): one SO_REUSEPORT socket per configured worker,
+/// fastpath hits answered inline, other queries in their own tasks, replies
+/// through the shared send workers. Returns the UDP address.
 ///
-/// On non-Unix, falls back to `start_udp_server`.
-///
-/// Returns the bound address. Callers are responsible for allocating client socket(s).
-///
-/// `n` should match the number of Tokio worker threads so each loop has a dedicated thread.
-pub fn start_udp_server_reuseport(
-    rt: &tokio::runtime::Runtime,
-    server: IxtrServer,
-    n: usize,
-    udp_read_timeout_ms: u64,
-) -> SocketAddr {
-    #[cfg(unix)]
-    {
-        use ixtr::server::transport::bind_udp;
-        use ixtr::server::transport::delegate::{UdpReceiver, UdpSender};
-        use tokio::sync::mpsc;
-
-        let addr_str = format!("{}:{}", "127.0.0.1", 0);
-        let (transports, addr) = rt
-            .block_on(bind_udp(&addr_str, n))
-            .expect("bind_udp failed");
-
-        // One send worker shared across all receive loops; uses first socket's sender.
-        let shared_sender = transports[0].sender();
-        let (send_tx, mut send_rx) = mpsc::unbounded_channel::<(Vec<u8>, std::net::SocketAddr)>();
-        let send_tx = Arc::new(send_tx);
-        rt.spawn(async move {
-            while let Some((response, peer)) = send_rx.recv().await {
-                let _ = shared_sender.send_to(&response, peer).await;
-            }
-        });
-
-        let timeout = std::time::Duration::from_millis(udp_read_timeout_ms);
-        for mut transport in transports {
-            let s = server.clone();
-            let tx = Arc::clone(&send_tx);
-            rt.spawn(async move {
-                loop {
-                    match tokio::time::timeout(timeout, transport.recv()).await {
-                        Ok(Ok(datagram)) => {
-                            let peer = datagram.peer;
-                            if let Some(response) = s.process_udp(datagram.data, peer).await {
-                                let _ = tx.send((response, peer));
-                            }
-                        }
-                        Ok(Err(_)) => break,
-                        Err(_) => continue,
-                    }
-                }
-            });
-        }
-
-        addr
-    }
-
-    // Non-Unix fallback: single socket, single inline loop.
-    #[cfg(not(unix))]
-    start_udp_server(rt, server)
+/// The server runs until the runtime is dropped. Callers are responsible for
+/// allocating their own client socket(s).
+pub fn start_udp_server_reuseport(rt: &tokio::runtime::Runtime, server: IxtrServer) -> SocketAddr {
+    let bound = rt.block_on(server.bind()).expect("bind failed");
+    let addr = bound.udp_addr();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    // Never signal shutdown: the server lives as long as the runtime.
+    std::mem::forget(shutdown_tx);
+    rt.spawn(bound.serve(shutdown_rx));
+    addr
 }
 
 /// Binds a TCP server and spawns its dispatch loop.
