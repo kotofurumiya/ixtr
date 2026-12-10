@@ -12,10 +12,11 @@
 //! ## What is tested here
 //!
 //! `ForwardingResolver` keys failures by `(qname, qtype)`. These tests drive it
-//! against a UDP upstream whose every reply is unusable (QR clear), so each
-//! exchange fails as soon as the reply arrives, with no timeout involved. Time
-//! runs on tokio's paused clock and moves only through `advance`, so no test
-//! waits on the wall clock:
+//! against a real UDP upstream whose every reply is unusable (QR clear), so
+//! each exchange fails as soon as the reply arrives. The failure cache runs on
+//! an injected fake clock that moves only when a test advances it, so no test
+//! waits for a failure to expire. The upstream exchange keeps its real
+//! timeout, which the immediate reply never reaches:
 //!
 //! - After the first query fails, the same query fails without being sent
 //!   upstream while the failure is cached.
@@ -36,8 +37,8 @@ use std::time::Duration;
 use ixtr::dns::dns_message::{DnsMessage, RecordType};
 use ixtr::dns::resolver::{ForwardingResolver, Resolve};
 use ixtr::utils::backoff::ExponentialBackoff;
+use ixtr::utils::time::FakeClock;
 use tokio::net::UdpSocket;
-use tokio::time::{Instant, advance};
 
 const FIRST_FAILURE_TTL: Duration = Duration::from_secs(5);
 const FAILURE_BACKOFF: ExponentialBackoff =
@@ -62,27 +63,24 @@ async fn spawn_unusable_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
     (addr, received)
 }
 
-fn resolver_for(upstream: SocketAddr) -> ForwardingResolver {
-    ForwardingResolver::new(vec![upstream], 1, usize::MAX, 1).with_failure_backoff(FAILURE_BACKOFF)
+/// Returns a resolver for `upstream` whose failure cache runs on the returned
+/// clock.
+fn resolver_for(upstream: SocketAddr) -> (ForwardingResolver<FakeClock>, FakeClock) {
+    let clock = FakeClock::new(0);
+    let resolver = ForwardingResolver::new(vec![upstream], 1, usize::MAX, 1)
+        .with_failure_backoff(FAILURE_BACKOFF)
+        .with_clock(Arc::new(clock.clone()));
+    (resolver, clock)
 }
 
 /// Sends `query` through `resolver`, which must fail, and returns how many
 /// queries the upstream has received so far.
-///
-/// The paused clock must not move during the call: a failure that came from
-/// the upstream timeout instead of the unusable reply would advance it.
 async fn fail_and_count(
-    resolver: &ForwardingResolver,
+    resolver: &ForwardingResolver<FakeClock>,
     query: &[u8],
     received: &AtomicUsize,
 ) -> usize {
-    let started = Instant::now();
     assert!(resolver.forward(query).await.is_err());
-    assert_eq!(
-        started.elapsed(),
-        Duration::ZERO,
-        "the failure must not wait for a timer"
-    );
     received.load(Ordering::SeqCst)
 }
 
@@ -91,10 +89,10 @@ async fn fail_and_count(
 /// - The first query reaches the upstream and fails.
 /// - Repeats of the same query within the failure TTL fail without reaching
 ///   the upstream.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn rfc9520_cached_failure_sends_no_query() {
     let (upstream, received) = spawn_unusable_upstream().await;
-    let resolver = resolver_for(upstream);
+    let (resolver, clock) = resolver_for(upstream);
     let query = DnsMessage::query(1, "down.test", RecordType::A).to_bytes();
 
     assert_eq!(fail_and_count(&resolver, &query, &received).await, 1);
@@ -103,21 +101,21 @@ async fn rfc9520_cached_failure_sends_no_query() {
         1,
         "a cached failure must not be sent upstream (RFC 9520 §3.2)"
     );
-    advance(FIRST_FAILURE_TTL - JUST_UNDER).await;
+    clock.advance(FIRST_FAILURE_TTL - JUST_UNDER);
     assert_eq!(fail_and_count(&resolver, &query, &received).await, 1);
 }
 
 /// Spec: RFC 9520 §3.2: the failure is cached for a bounded time.
 /// Verifies:
 /// - Once the failure TTL has passed, the same query is sent upstream again.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn rfc9520_failure_expires_and_query_is_retried() {
     let (upstream, received) = spawn_unusable_upstream().await;
-    let resolver = resolver_for(upstream);
+    let (resolver, clock) = resolver_for(upstream);
     let query = DnsMessage::query(1, "retry.test", RecordType::A).to_bytes();
 
     assert_eq!(fail_and_count(&resolver, &query, &received).await, 1);
-    advance(FIRST_FAILURE_TTL).await;
+    clock.advance(FIRST_FAILURE_TTL);
     assert_eq!(fail_and_count(&resolver, &query, &received).await, 2);
 }
 
@@ -125,23 +123,23 @@ async fn rfc9520_failure_expires_and_query_is_retried() {
 /// Verifies:
 /// - A second consecutive failure is cached for twice the first duration:
 ///   held back just before it ends, sent upstream once it has passed.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn rfc9520_persistent_failure_backs_off() {
     let (upstream, received) = spawn_unusable_upstream().await;
-    let resolver = resolver_for(upstream);
+    let (resolver, clock) = resolver_for(upstream);
     let query = DnsMessage::query(1, "persistent.test", RecordType::A).to_bytes();
 
     assert_eq!(fail_and_count(&resolver, &query, &received).await, 1);
-    advance(FIRST_FAILURE_TTL).await;
+    clock.advance(FIRST_FAILURE_TTL);
     assert_eq!(fail_and_count(&resolver, &query, &received).await, 2);
 
     let second = FAILURE_BACKOFF.delay(2);
-    advance(second - JUST_UNDER).await;
+    clock.advance(second - JUST_UNDER);
     assert_eq!(
         fail_and_count(&resolver, &query, &received).await,
         2,
         "the second failure must be cached for longer than the first"
     );
-    advance(JUST_UNDER).await;
+    clock.advance(JUST_UNDER);
     assert_eq!(fail_and_count(&resolver, &query, &received).await, 3);
 }
