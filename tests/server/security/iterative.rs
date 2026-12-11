@@ -5,6 +5,9 @@
 //! iterative traversal code path is exercised end-to-end.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use tokio::net::UdpSocket;
 
 use ixtr::dns::dns_message::wire::RawDnsWire;
 use ixtr::dns::dns_message::{
@@ -12,7 +15,7 @@ use ixtr::dns::dns_message::{
     ResponseCode,
 };
 use ixtr::dns::dnssec::ValidationState;
-use ixtr::dns::resolver::IterativeResolver;
+use ixtr::dns::resolver::{IterativeResolver, Resolve};
 use ixtr::server::store::{CacheUpdate, DnsStore, DnsStoreMemory, LookupResult};
 
 use super::helpers;
@@ -374,5 +377,75 @@ async fn cname_target_nxdomain() {
         msg.header.response_code,
         ResponseCode::NameError,
         "CNAME pointing to a non-existent target must yield NXDOMAIN"
+    );
+}
+
+/// A referral fan-out of glue-less NS names stays within the per-query upstream budget.
+///
+/// The fake server answers every query, including the resolver's own NS address
+/// lookups, with a referral to many out-of-bailiwick NS names and no glue. Each NS
+/// name then needs its own walk from the root, which meets the same referral, so
+/// without a budget one client query would expand multiplicatively (the
+/// NXNSAttack pattern, https://www.nxnsattack.com/).
+#[tokio::test]
+async fn glueless_referral_fan_out_is_bounded() {
+    const NS_PER_REFERRAL: usize = 20;
+    // Mirrors the resolver's per-query exchange budget.
+    const MAX_EXCHANGES_PER_QUERY: usize = 100;
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let received = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&received);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
+                return;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            let Ok(request) = DnsMessage::from_bytes(&buf[..len]) else {
+                continue;
+            };
+            let authority: Vec<DnsResourceRecord> = (0..NS_PER_REFERRAL)
+                .map(|i| {
+                    DnsResourceRecord::new(
+                        Domain::new("victim.test"),
+                        RecordType::NS,
+                        RecordClass::IN,
+                        3600,
+                        Domain::new(format!("ns{i}.fanout{i}.example")).to_qname_full(),
+                    )
+                })
+                .collect();
+            let mut header = DnsHeader::new();
+            header.id = request.header.id;
+            header.query_response = true;
+            header.response_code = ResponseCode::NoError;
+            header.question_count = request.questions.len() as u16;
+            header.authority_count = authority.len() as u16;
+            let referral = DnsMessage {
+                header,
+                questions: request.questions,
+                answers: vec![],
+                authority,
+                additional: vec![],
+            };
+            let _ = socket.send_to(&referral.to_bytes(), peer).await;
+        }
+    });
+
+    let resolver = IterativeResolver::new(1).with_root_hints(vec![addr]);
+    let query = DnsMessage::query(0x0001, "www.victim.test", RecordType::A).to_bytes();
+    let result = resolver.forward(&query).await;
+
+    assert!(
+        result.is_err(),
+        "an endless referral chain must not resolve"
+    );
+    let sent = received.load(Ordering::SeqCst);
+    assert!(
+        sent <= MAX_EXCHANGES_PER_QUERY,
+        "one client query sent {sent} upstream queries, above the budget of {MAX_EXCHANGES_PER_QUERY}"
     );
 }

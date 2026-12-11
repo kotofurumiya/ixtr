@@ -18,6 +18,17 @@ use crate::utils::backoff::ExponentialBackoff;
 
 const DEFAULT_MAX_HOPS: u8 = 16;
 
+/// Upper bound on name server exchanges one client query may cause, counting
+/// CNAME chasing and NS address lookups. Comparable to BIND's
+/// `max-recursion-queries`.
+const MAX_EXCHANGES_PER_QUERY: u16 = 100;
+
+/// Upper bound on NS address lookups (glue-less or out-of-bailiwick NS names)
+/// one client query may start. Comparable to PowerDNS Recursor's
+/// `max-ns-address-qperq`, the NXNSAttack mitigation
+/// (https://www.nxnsattack.com/).
+const MAX_NS_LOOKUPS_PER_QUERY: u8 = 10;
+
 /// Errors produced during iterative DNS resolution.
 #[derive(Debug, thiserror::Error)]
 pub enum IterativeResolverError {
@@ -31,6 +42,55 @@ pub enum IterativeResolverError {
     Coalesced,
     #[error("resolution failed recently and is not retried yet")]
     RecentlyFailed,
+    #[error("upstream query budget for this client query exhausted")]
+    BudgetExhausted,
+}
+
+/// The upstream work one client query may still cause.
+///
+/// The hop limit bounds the depth of a single delegation chain, but each hop
+/// can fan out into one NS address lookup per NS name, each walking its own
+/// chain, so the total grows multiplicatively with the NS count. This budget
+/// is shared by every nested resolution a client query triggers and bounds
+/// that total.
+struct QueryBudget {
+    exchanges_left: u16,
+    ns_lookups_left: u8,
+}
+
+impl Default for QueryBudget {
+    fn default() -> Self {
+        Self {
+            exchanges_left: MAX_EXCHANGES_PER_QUERY,
+            ns_lookups_left: MAX_NS_LOOKUPS_PER_QUERY,
+        }
+    }
+}
+
+impl QueryBudget {
+    /// Takes one name server exchange from the budget.
+    fn spend_exchange(&mut self) -> Result<(), IterativeResolverError> {
+        self.exchanges_left = self
+            .exchanges_left
+            .checked_sub(1)
+            .ok_or(IterativeResolverError::BudgetExhausted)?;
+        Ok(())
+    }
+
+    /// Takes one NS address lookup from the budget; false when none is left.
+    fn spend_ns_lookup(&mut self) -> bool {
+        match self.ns_lookups_left.checked_sub(1) {
+            Some(left) => {
+                self.ns_lookups_left = left;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn exchanges_exhausted(&self) -> bool {
+        self.exchanges_left == 0
+    }
 }
 
 /// Resolves DNS queries via iterative name server traversal starting from root hints.
@@ -160,7 +220,8 @@ impl IterativeResolver {
             return Err(IterativeResolverError::NoNameservers);
         };
         let qtype = RecordType::from_u16(key.qtype);
-        self.resolve_iteratively(&key.name, qtype, request, self.max_hops)
+        let mut budget = QueryBudget::default();
+        self.resolve_iteratively(&key.name, qtype, request, self.max_hops, &mut budget)
             .await
     }
 
@@ -168,6 +229,8 @@ impl IterativeResolver {
     ///
     /// `orig_request` is the original client wire message; its TXID is preserved
     /// in the final response so the caller can match it.
+    ///
+    /// `budget` is shared with every nested resolution of the same client query.
     ///
     /// Returns a boxed future to allow recursion (CNAME following and NS address lookups
     /// both call back into this method, which async fn cannot support without boxing).
@@ -177,8 +240,9 @@ impl IterativeResolver {
         qtype: RecordType,
         orig_request: &'a [u8],
         hops: u8,
+        budget: &'a mut QueryBudget,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, IterativeResolverError>> + Send + 'a>> {
-        Box::pin(self.resolve_iteratively_inner(qname, qtype, orig_request, hops))
+        Box::pin(self.resolve_iteratively_inner(qname, qtype, orig_request, hops, budget))
     }
 
     async fn resolve_iteratively_inner(
@@ -187,6 +251,7 @@ impl IterativeResolver {
         qtype: RecordType,
         orig_request: &[u8],
         hops: u8,
+        budget: &mut QueryBudget,
     ) -> Result<Vec<u8>, IterativeResolverError> {
         if hops == 0 {
             return Err(IterativeResolverError::MaxHopsExceeded);
@@ -211,7 +276,7 @@ impl IterativeResolver {
             hops_left -= 1;
 
             // Query each name server in order, stopping at the first success.
-            let raw = self.query_any(&query, &nameservers).await?;
+            let raw = self.query_any(&query, &nameservers, budget).await?;
 
             let msg = match DnsMessage::from_bytes(&raw) {
                 Ok(m) => m,
@@ -236,7 +301,7 @@ impl IterativeResolver {
                         .collect();
 
                     let target_wire = self
-                        .resolve_iteratively(&target, qtype, orig_request, hops_left)
+                        .resolve_iteratively(&target, qtype, orig_request, hops_left, budget)
                         .await?;
 
                     // Synthesize combined response; fall back to raw target wire on parse failure.
@@ -267,13 +332,20 @@ impl IterativeResolver {
                                 &delegated_zone,
                                 querying_root,
                                 hops_left,
+                                budget,
                             )
                             .await,
                         );
                     }
 
                     if next.is_empty() {
-                        return Err(IterativeResolverError::NoNameservers);
+                        // NS address lookups swallow their errors, so report an exhausted
+                        // budget here rather than as a missing name server.
+                        return Err(if budget.exchanges_exhausted() {
+                            IterativeResolverError::BudgetExhausted
+                        } else {
+                            IterativeResolverError::NoNameservers
+                        });
                     }
                     nameservers = next;
                     querying_root = false;
@@ -302,6 +374,7 @@ impl IterativeResolver {
         delegated_zone: &str,
         querying_root: bool,
         hops_left: u8,
+        budget: &mut QueryBudget,
     ) -> Vec<SocketAddr> {
         // Static overrides take priority: used in tests to direct queries to
         // ephemeral-port nameservers without needing glue.
@@ -319,22 +392,28 @@ impl IterativeResolver {
         if hops_left == 0 {
             return Vec::new();
         }
-        self.resolve_ns_addrs(ns_name, hops_left - 1).await
+        self.resolve_ns_addrs(ns_name, hops_left - 1, budget).await
     }
 
     /// Resolves A/AAAA addresses for a name server name via iterative resolution.
     ///
     /// Returns the collected addresses as `SocketAddr` with port 53.
     /// Errors are silently swallowed so that one failing NS never blocks others.
-    async fn resolve_ns_addrs(&self, ns_name: &str, hops: u8) -> Vec<SocketAddr> {
-        if hops == 0 {
+    /// Returns nothing once `budget` has no NS address lookups left.
+    async fn resolve_ns_addrs(
+        &self,
+        ns_name: &str,
+        hops: u8,
+        budget: &mut QueryBudget,
+    ) -> Vec<SocketAddr> {
+        if hops == 0 || !budget.spend_ns_lookup() {
             return Vec::new();
         }
         let Some(a_query) = build_iterative_query(ns_name, RecordType::A) else {
             return Vec::new();
         };
         let Ok(raw) = self
-            .resolve_from_wire(ns_name, RecordType::A, &a_query, hops)
+            .resolve_from_wire(ns_name, RecordType::A, &a_query, hops, budget)
             .await
         else {
             return Vec::new();
@@ -357,7 +436,7 @@ impl IterativeResolver {
         if addrs.is_empty()
             && let Some(aaaa_query) = build_iterative_query(ns_name, RecordType::AAAA)
             && let Ok(raw6) = self
-                .resolve_from_wire(ns_name, RecordType::AAAA, &aaaa_query, hops)
+                .resolve_from_wire(ns_name, RecordType::AAAA, &aaaa_query, hops, budget)
                 .await
             && let Ok(msg6) = DnsMessage::from_bytes(&raw6)
         {
@@ -382,20 +461,27 @@ impl IterativeResolver {
         qtype: RecordType,
         query: &[u8],
         hops: u8,
+        budget: &mut QueryBudget,
     ) -> Result<Vec<u8>, IterativeResolverError> {
         // We pass `query` as both the query and orig_request since we don't need
         // TXID preservation for internal NS address lookups.
-        self.resolve_iteratively(qname, qtype, query, hops).await
+        self.resolve_iteratively(qname, qtype, query, hops, budget)
+            .await
     }
 
     /// Sends `query` to each server in `nameservers` in order and returns the first success.
+    ///
+    /// Every attempt, failed or not, is charged to `budget`, since each one puts a
+    /// packet on the wire.
     async fn query_any(
         &self,
         query: &[u8],
         nameservers: &[SocketAddr],
+        budget: &mut QueryBudget,
     ) -> Result<Vec<u8>, IterativeResolverError> {
         let mut last_err = None;
         for &ns in nameservers {
+            budget.spend_exchange()?;
             match self.transport.exchange(query, ns).await {
                 Ok(resp) => return Ok(resp),
                 Err(e) => last_err = Some(e),
