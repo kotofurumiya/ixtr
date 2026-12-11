@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -92,6 +92,33 @@ impl QueryBudget {
     /// Whether either part of the budget has run out.
     fn exhausted(&self) -> bool {
         self.exchanges_left == 0 || self.ns_lookups_left == 0
+    }
+}
+
+/// The name servers to ask at the current step of a resolution, in the order
+/// they are tried.
+///
+/// Names whose addresses are already known (static overrides, trusted glue,
+/// the NS address cache) are tried first. Glue-less names are kept as names and
+/// resolved one at a time, only after every known address has failed, so a
+/// referral listing many glue-less NS names costs one NS address lookup when
+/// the first resolved server answers.
+#[derive(Default)]
+struct Delegation {
+    addrs: VecDeque<SocketAddr>,
+    unresolved: VecDeque<String>,
+}
+
+impl Delegation {
+    fn from_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Self {
+        Self {
+            addrs: addrs.into_iter().collect(),
+            unresolved: VecDeque::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.addrs.is_empty() && self.unresolved.is_empty()
     }
 }
 
@@ -269,7 +296,7 @@ impl IterativeResolver {
             None => return Err(IterativeResolverError::NoNameservers),
         };
 
-        let mut nameservers: Vec<SocketAddr> = self.roots.addrs();
+        let mut nameservers = Delegation::from_addrs(self.roots.addrs());
         let mut hops_left = hops;
         // True only while `nameservers` still holds the root hints, i.e. for the
         // response to the very first query of this call. Used to grant root
@@ -282,8 +309,12 @@ impl IterativeResolver {
             }
             hops_left -= 1;
 
-            // Query each name server in order, stopping at the first success.
-            let raw = self.query_any(&query, &nameservers, budget).await?;
+            // Query the name servers in order, stopping at the first response. A
+            // server that responds is not asked again at this step, so an
+            // unusable response moves on to the next one.
+            let raw = self
+                .query_delegation(&query, &mut nameservers, hops_left, budget)
+                .await?;
 
             let msg = match DnsMessage::from_bytes(&raw) {
                 Ok(m) => m,
@@ -328,31 +359,9 @@ impl IterativeResolver {
                         return Err(IterativeResolverError::NoNameservers);
                     }
 
-                    // Each NS name is resolved to addresses independently; the loop only
-                    // aggregates the results.
-                    let mut next: Vec<SocketAddr> = Vec::new();
-                    for ns_name in &ns_names {
-                        next.extend(
-                            self.resolve_one_ns(
-                                ns_name,
-                                &msg,
-                                &delegated_zone,
-                                querying_root,
-                                hops_left,
-                                budget,
-                            )
-                            .await,
-                        );
-                    }
-
+                    let next = self.delegation(&ns_names, &msg, &delegated_zone, querying_root);
                     if next.is_empty() {
-                        // NS address lookups swallow their errors, so report an exhausted
-                        // budget here rather than as a missing name server.
-                        return Err(if budget.exhausted() {
-                            IterativeResolverError::BudgetExhausted
-                        } else {
-                            IterativeResolverError::NoNameservers
-                        });
+                        return Err(IterativeResolverError::NoNameservers);
                     }
                     nameservers = next;
                     querying_root = false;
@@ -366,40 +375,81 @@ impl IterativeResolver {
         }
     }
 
-    /// Decides how to reach `ns_name`, one of a static override, trusted glue, or
-    /// recursive resolution of the NS name itself.
+    /// Builds the delegation for the NS names of a referral to `delegated_zone`.
     ///
-    /// This is the per-NS counterpart to the delegation-following loop in
-    /// `resolve_iteratively_inner`: that loop only walks the chain of referrals,
-    /// while this method makes the independent decision of how to obtain a single
-    /// NS name's addresses. Returns addresses in priority order; empty when none
-    /// could be resolved (a failing NS never blocks its siblings).
-    async fn resolve_one_ns(
+    /// Each name is reached through a static override, trusted glue or the NS
+    /// address cache when one of them has its addresses. Any other name is left
+    /// to be resolved when the delegation runs out of addresses, except one whose
+    /// resolution failed recently, which is dropped.
+    fn delegation(
         &self,
-        ns_name: &str,
+        ns_names: &[String],
         referral: &DnsMessage,
         delegated_zone: &str,
         querying_root: bool,
-        hops_left: u8,
-        budget: &mut QueryBudget,
-    ) -> Vec<SocketAddr> {
-        // Static overrides take priority: used in tests to direct queries to
-        // ephemeral-port nameservers without needing glue.
-        if let Some(&addr) = self.ns_addrs.get(ns_name) {
-            return vec![addr];
-        }
-        if trusts_glue(ns_name, delegated_zone, querying_root) {
-            let glue = referral.glue_for_ns(ns_name);
-            if !glue.is_empty() {
-                return glue;
+    ) -> Delegation {
+        let mut delegation = Delegation::default();
+        for ns_name in ns_names {
+            // Static overrides take priority: used in tests to direct queries to
+            // ephemeral-port nameservers without needing glue.
+            if let Some(&addr) = self.ns_addrs.get(ns_name) {
+                delegation.addrs.push_back(addr);
+                continue;
+            }
+            if trusts_glue(ns_name, delegated_zone, querying_root) {
+                let glue = referral.glue_for_ns(ns_name);
+                if !glue.is_empty() {
+                    delegation.addrs.extend(glue);
+                    continue;
+                }
+            }
+            match self.ns_addr_cache.lookup(ns_name) {
+                NsAddrLookup::Addrs(addrs) => delegation.addrs.extend(addrs),
+                NsAddrLookup::RecentlyFailed => {}
+                NsAddrLookup::Unknown => delegation.unresolved.push_back(ns_name.clone()),
             }
         }
-        // Out-of-bailiwick or no glue: resolve the NS name iteratively.
-        // Use hops_left - 1 to account for this meta-query.
-        if hops_left == 0 {
-            return Vec::new();
+        delegation
+    }
+
+    /// Sends `query` to the servers of `delegation` in order and returns the first
+    /// response, resolving the next unresolved NS name whenever the known
+    /// addresses run out.
+    ///
+    /// Servers are taken out of `delegation` as they are tried. Every attempt,
+    /// failed or not, is charged to `budget`, since each one puts a packet on the
+    /// wire. NS names are resolved with one hop fewer than `hops`.
+    async fn query_delegation(
+        &self,
+        query: &[u8],
+        delegation: &mut Delegation,
+        hops: u8,
+        budget: &mut QueryBudget,
+    ) -> Result<Vec<u8>, IterativeResolverError> {
+        let mut last_err = None;
+        loop {
+            if let Some(ns) = delegation.addrs.pop_front() {
+                budget.spend_exchange()?;
+                match self.transport.exchange(query, ns).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(e) => last_err = Some(e),
+                }
+            } else if let Some(ns_name) = delegation.unresolved.pop_front() {
+                if let Some(lookup_hops) = hops.checked_sub(1) {
+                    let addrs = self.resolve_ns_addrs(&ns_name, lookup_hops, budget).await;
+                    delegation.addrs.extend(addrs);
+                }
+            } else {
+                break;
+            }
         }
-        self.resolve_ns_addrs(ns_name, hops_left - 1, budget).await
+        // NS address lookups swallow their errors, so report an exhausted budget
+        // here rather than as unreachable name servers.
+        Err(match last_err {
+            _ if budget.exhausted() => IterativeResolverError::BudgetExhausted,
+            Some(e) => IterativeResolverError::AllFailed(e),
+            None => IterativeResolverError::NoNameservers,
+        })
     }
 
     /// Returns the addresses of a name server name, from the NS address cache or
@@ -514,29 +564,6 @@ impl IterativeResolver {
         // TXID preservation for internal NS address lookups.
         self.resolve_iteratively(qname, qtype, query, hops, budget)
             .await
-    }
-
-    /// Sends `query` to each server in `nameservers` in order and returns the first success.
-    ///
-    /// Every attempt, failed or not, is charged to `budget`, since each one puts a
-    /// packet on the wire.
-    async fn query_any(
-        &self,
-        query: &[u8],
-        nameservers: &[SocketAddr],
-        budget: &mut QueryBudget,
-    ) -> Result<Vec<u8>, IterativeResolverError> {
-        let mut last_err = None;
-        for &ns in nameservers {
-            budget.spend_exchange()?;
-            match self.transport.exchange(query, ns).await {
-                Ok(resp) => return Ok(resp),
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(IterativeResolverError::AllFailed(last_err.unwrap_or_else(
-            || std::io::Error::other("no name servers to query"),
-        )))
     }
 }
 

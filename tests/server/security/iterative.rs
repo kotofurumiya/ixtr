@@ -5,6 +5,7 @@
 //! iterative traversal code path is exercised end-to-end.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -560,5 +561,50 @@ async fn glueless_ns_failure_is_remembered_across_queries() {
         times_asked(&received, "ns.missing.test", RecordType::A),
         1,
         "the failed NS name must not be looked up again while its failure is remembered"
+    );
+}
+
+/// Glue-less NS names of a referral are resolved only when no name server
+/// with a known address answers.
+///
+/// The referral lists a glue-less NS name first and a name server whose
+/// address is pinned second. The pinned server answers, so the glue-less name
+/// is never looked up.
+#[tokio::test]
+async fn glueless_ns_is_not_resolved_while_a_known_server_answers() {
+    let referred = AtomicBool::new(false);
+    let (addr, received) = spawn_scripted_server(move |request| {
+        // The same server plays the root, which refers the first query, and
+        // the pinned name server, which answers the repeated one.
+        if referred.swap(true, Ordering::SeqCst) {
+            let answer = DnsResourceRecord::new(
+                Domain::new("www.target.test"),
+                RecordType::A,
+                RecordClass::IN,
+                300,
+                vec![192, 0, 2, 10],
+            );
+            response(request, ResponseCode::NoError, vec![answer], vec![])
+        } else {
+            let referral = vec![
+                ns_record("target.test", "ns.glueless.test"),
+                ns_record("target.test", "ns.pinned.test"),
+            ];
+            response(request, ResponseCode::NoError, vec![], referral)
+        }
+    })
+    .await;
+
+    let resolver = IterativeResolver::new(1)
+        .with_root_hints(vec![addr])
+        .with_ns_addrs([("ns.pinned.test", addr)]);
+    let query = DnsMessage::query(1, "www.target.test", RecordType::A).to_bytes();
+    let result = resolver.forward(&query).await;
+
+    assert!(result.is_ok(), "the pinned name server answers");
+    assert_eq!(
+        times_asked(&received, "ns.glueless.test", RecordType::A),
+        0,
+        "the glue-less NS name must not be looked up while a known server answers"
     );
 }
