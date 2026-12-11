@@ -13,12 +13,14 @@
 //!
 //! Each thread keeps its own idle sockets. A socket stays registered with the
 //! runtime of the thread that opened it, so lending it to a query on another
-//! runtime would route every reply through that runtime's thread. It also
-//! keeps threads from contending on one shared list.
+//! runtime would route every reply through that runtime's thread, or through
+//! none once that runtime is gone. It also keeps threads from contending on
+//! one shared list.
 
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::io;
 use std::net::SocketAddr;
+use std::thread::{self, ThreadId};
 use std::time::Duration;
 
 use rand::RngExt;
@@ -81,13 +83,22 @@ pub struct RetiringPool {
     idle: ThreadLocal<RefCell<IdleSockets>>,
 }
 
-#[derive(Default)]
+/// Idle sockets of one thread.
 struct IdleSockets {
+    owner: ThreadId,
     v4: Vec<UpstreamSocket>,
     v6: Vec<UpstreamSocket>,
 }
 
 impl IdleSockets {
+    fn new() -> Self {
+        Self {
+            owner: thread::current().id(),
+            v4: Vec::new(),
+            v6: Vec::new(),
+        }
+    }
+
     fn family(&mut self, target: SocketAddr) -> &mut Vec<UpstreamSocket> {
         if target.is_ipv4() {
             &mut self.v4
@@ -105,15 +116,26 @@ impl RetiringPool {
         }
     }
 
-    fn idle(&self) -> &RefCell<IdleSockets> {
-        self.idle.get_or_default()
+    /// The calling thread's idle sockets.
+    fn idle(&self) -> RefMut<'_, IdleSockets> {
+        let mut sockets = self
+            .idle
+            .get_or(|| RefCell::new(IdleSockets::new()))
+            .borrow_mut();
+        // `ThreadLocal` hands the slot of a thread that has exited, contents
+        // included, to the next new thread. Those sockets belong to the old
+        // thread's runtime, so they are closed rather than lent out.
+        if sockets.owner != thread::current().id() {
+            *sockets = IdleSockets::new();
+        }
+        sockets
     }
 }
 
 impl SocketPool for RetiringPool {
     fn take(&self, target: SocketAddr) -> io::Result<UpstreamSocket> {
         let reused = {
-            let mut sockets = self.idle().borrow_mut();
+            let mut sockets = self.idle();
             let idle = sockets.family(target);
             let count = idle.len();
             if count > 0 && count >= self.config.min_idle_per_thread() {
@@ -138,7 +160,7 @@ impl SocketPool for RetiringPool {
         {
             return;
         }
-        let mut sockets = self.idle().borrow_mut();
+        let mut sockets = self.idle();
         let idle = sockets.family(target);
         if idle.len() < config.max_idle_per_thread() {
             idle.push(socket);
@@ -172,7 +194,7 @@ mod tests {
     }
 
     fn idle_count(pool: &RetiringPool) -> usize {
-        pool.idle().borrow().v4.len()
+        pool.idle().v4.len()
     }
 
     #[tokio::test]
@@ -258,20 +280,27 @@ mod tests {
     #[test]
     fn each_thread_keeps_its_own_idle_sockets() {
         let pool = pool(1, 0.0);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                rt.block_on(async {
-                    let (_up, addr) = upstream().await;
-                    let socket = pool.take(addr).unwrap();
-                    pool.give_back(socket, addr);
-                    assert_eq!(idle_count(&pool), 1);
+        let on_new_thread = |expected_idle_before: usize| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async {
+                        assert_eq!(idle_count(&pool), expected_idle_before);
+                        let (_up, addr) = upstream().await;
+                        let socket = pool.take(addr).unwrap();
+                        pool.give_back(socket, addr);
+                        assert_eq!(idle_count(&pool), 1);
+                    });
                 });
             });
-        });
+        };
+        on_new_thread(0);
+        // A thread started after the first has exited may be handed its
+        // slot, but not the sockets in it.
+        on_new_thread(0);
         assert_eq!(idle_count(&pool), 0);
     }
 }
