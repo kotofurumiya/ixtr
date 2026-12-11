@@ -730,8 +730,8 @@ pub(crate) fn build_iterative_query(qname: &str, qtype: RecordType) -> Option<Ve
 ///   `ns1.other.com`   in `example.com` → false (out-of-bailiwick)
 ///   `any`             in `.`           → true  (root contains everything)
 pub(crate) fn is_in_bailiwick(ns_name: &str, delegated_zone: &str) -> bool {
-    let ns = ns_name.to_lowercase();
-    let zone = delegated_zone.to_lowercase();
+    let ns = ns_name.to_ascii_lowercase();
+    let zone = delegated_zone.to_ascii_lowercase();
     // Root zone contains every name.
     if zone == "." || zone.is_empty() {
         return true;

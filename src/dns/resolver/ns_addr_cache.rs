@@ -83,7 +83,7 @@ impl<C: Clock> NsAddrCache<C> {
     pub(crate) fn lookup(&self, ns_name: &str) -> NsAddrLookup {
         let entries = self.entries.lock().unwrap();
         let now = self.clock.now_monotonic();
-        match entries.get(&ns_name.to_lowercase()) {
+        match entries.get(&ns_name.to_ascii_lowercase()) {
             Some(Entry::Resolved { addrs, until }) if now < *until => {
                 NsAddrLookup::Addrs(addrs.clone())
             }
@@ -112,7 +112,7 @@ impl<C: Clock> NsAddrCache<C> {
     pub(crate) fn store_failure(&self, ns_name: &str) {
         let now = self.clock.now_monotonic();
         let mut entries = self.entries.lock().unwrap();
-        let prior_failures = match entries.get(&ns_name.to_lowercase()) {
+        let prior_failures = match entries.get(&ns_name.to_ascii_lowercase()) {
             Some(Entry::Failed { until, failures })
                 if now.saturating_duration_since(*until) < self.failure_backoff.max() =>
             {
@@ -134,7 +134,7 @@ impl<C: Clock> NsAddrCache<C> {
     /// cache reaches [`MAX_ENTRIES`], and an entry that still finds it full is
     /// dropped unless it replaces one already held for the same name.
     fn insert(entries: &mut HashMap<String, Entry>, ns_name: &str, entry: Entry, now: Instant) {
-        let key = ns_name.to_lowercase();
+        let key = ns_name.to_ascii_lowercase();
         if entries.len() >= MAX_ENTRIES && !entries.contains_key(&key) {
             entries.retain(|_, e| e.until() > now);
             if entries.len() >= MAX_ENTRIES {

@@ -56,7 +56,7 @@ pub async fn upsert<S: DnsStore, C: Clock>(
     Json(body): Json<UpsertRRset>,
 ) -> Result<(StatusCode, Json<RRset>), (StatusCode, Json<ErrorBody>)> {
     let zone = normalize_zone(&zone);
-    let name = name.to_lowercase();
+    let name = name.to_ascii_lowercase();
     let rtype_str = record_type.to_uppercase();
     let fqdn = to_fqdn(&zone, &name);
 
@@ -132,7 +132,7 @@ pub async fn get<S: DnsStore, C: Clock>(
     Path((zone, name, record_type)): Path<(String, String, String)>,
 ) -> Result<Json<RRset>, (StatusCode, Json<ErrorBody>)> {
     let zone = normalize_zone(&zone);
-    let name = name.to_lowercase();
+    let name = name.to_ascii_lowercase();
     let rtype_str = record_type.to_uppercase();
     let fqdn = to_fqdn(&zone, &name);
 
@@ -194,7 +194,7 @@ pub async fn delete<S: DnsStore, C: Clock>(
     Path((zone, name, record_type)): Path<(String, String, String)>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
     let zone = normalize_zone(&zone);
-    let name = name.to_lowercase();
+    let name = name.to_ascii_lowercase();
     let rtype_str = record_type.to_uppercase();
 
     let parsed_rtype = rtype_str.parse::<RecordType>().map_err(|_| {

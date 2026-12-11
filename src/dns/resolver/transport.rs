@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::dns::dns_message::wire::RawDnsWire;
+use crate::dns::dns_message::wire::{RawDnsWire, ReplyMatch};
 use crate::utils::container::Pool;
 
 /// Time to wait for an upstream reply when no other timeout is configured.
@@ -94,7 +94,7 @@ impl DnsTransport {
             return Err(e);
         }
 
-        let buf = match Self::recv_reply(sock, INITIAL_BUF_SIZE, &fwd_txid, self.timeout).await {
+        let buf = match Self::recv_reply(sock, INITIAL_BUF_SIZE, &fwd_req, self.timeout).await {
             Ok(buf) => buf,
             Err(e) => {
                 if e.kind() != io::ErrorKind::TimedOut {
@@ -110,7 +110,7 @@ impl DnsTransport {
                 guard.invalidate();
                 return Err(e);
             }
-            match Self::recv_reply(sock, MAX_BUF_SIZE, &fwd_txid, self.timeout).await {
+            match Self::recv_reply(sock, MAX_BUF_SIZE, &fwd_req, self.timeout).await {
                 Ok(buf) => buf,
                 Err(e) => {
                     if e.kind() != io::ErrorKind::TimedOut {
@@ -134,35 +134,50 @@ impl DnsTransport {
         Ok(wire.into_bytes())
     }
 
-    /// Receives the reply carrying `fwd_txid` on `sock`, into a buffer of `buf_size` bytes.
+    /// Receives the reply to `fwd_req` on `sock`, into a buffer of `buf_size` bytes.
     ///
-    /// Datagrams with any other TXID are discarded and the wait continues, so a
-    /// late reply to an earlier query on the same pooled socket (one that timed
-    /// out, or whose exchange was cancelled after losing an upstream race) never
-    /// fails the current query. A mismatched TXID is never accepted.
+    /// Datagrams that are not a reply to `fwd_req` are discarded and the wait
+    /// continues. A late reply to an earlier query on the same pooled socket
+    /// therefore never fails the current query, and neither does a forged one.
+    /// A failure reply without a question cannot be tied to the query (RFC 5452
+    /// §9.1): it is kept, but only returned if no reply echoing the question
+    /// arrives before `wait` elapses. A datagram that fills the buffer is
+    /// returned as received, since it may have been cut short.
     ///
-    /// Fails with `ErrorKind::TimedOut` once `wait` elapses without a matching
-    /// reply; any other error comes from the socket itself.
+    /// Fails with `ErrorKind::TimedOut` once `wait` elapses with nothing to
+    /// return; any other error comes from the socket itself.
     async fn recv_reply(
         sock: &UdpSocket,
         buf_size: usize,
-        fwd_txid: &[u8; 2],
+        fwd_req: &[u8],
         wait: Duration,
     ) -> io::Result<Vec<u8>> {
         // Fixed when the wait starts so a stream of stray datagrams cannot
         // extend it.
         let deadline = Instant::now() + wait;
         let mut buf = vec![0u8; buf_size];
+        let mut unconfirmed_failure = None;
         loop {
             let n = match timeout_at(deadline, sock.recv(&mut buf)).await {
                 Ok(result) => result?,
                 Err(_) => {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "upstream timeout"));
+                    return unconfirmed_failure.ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::TimedOut, "upstream timeout")
+                    });
                 }
             };
-            if n >= 2 && &buf[0..2] == fwd_txid {
-                buf.truncate(n);
-                return Ok(buf);
+            let datagram = &buf[..n];
+            if n == buf_size && datagram.starts_with(&fwd_req[..2]) {
+                return Ok(datagram.to_vec());
+            }
+            match RawDnsWire::match_reply(datagram, fwd_req) {
+                ReplyMatch::Echoed | ReplyMatch::TruncatedWithoutQuestion => {
+                    return Ok(datagram.to_vec());
+                }
+                ReplyMatch::FailureWithoutQuestion => {
+                    unconfirmed_failure.get_or_insert_with(|| datagram.to_vec());
+                }
+                ReplyMatch::Invalid(_) => {}
             }
         }
     }
@@ -323,10 +338,16 @@ mod tests {
             .await
             .unwrap();
 
-        let resp =
-            DnsTransport::recv_reply(&client, INITIAL_BUF_SIZE, &txid, DEFAULT_UPSTREAM_TIMEOUT)
-                .await
-                .unwrap();
+        let mut fwd_req = QUERY;
+        fwd_req[0..2].copy_from_slice(&txid);
+        let resp = DnsTransport::recv_reply(
+            &client,
+            INITIAL_BUF_SIZE,
+            &fwd_req,
+            DEFAULT_UPSTREAM_TIMEOUT,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(&resp[0..2], &txid);
         assert_eq!(resp.last(), Some(&2), "the matching reply is accepted");
@@ -387,45 +408,93 @@ mod tests {
         );
     }
 
-    // A datagram that carries the pending TXID but is not a reply to the query
-    // fails the exchange at once instead of being served or waited out.
-    #[tokio::test]
-    async fn exchange_rejects_reply_with_qr_clear() {
-        let (upstream, addr) = fake_upstream().await;
-        let transport = DnsTransport::new(1);
-
-        let server = tokio::spawn(async move {
+    /// Answers the first query it receives with each of `replies(query)` in
+    /// order. Loopback delivers them in that order on the platforms this runs on.
+    fn answer_with(
+        upstream: UdpSocket,
+        replies: impl FnOnce(&[u8]) -> Vec<Vec<u8>> + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
             let mut query = [0u8; 512];
             let (n, peer) = upstream.recv_from(&mut query).await.unwrap();
-            let mut echoed = query[..n].to_vec();
-            echoed[2] &= 0x7F;
-            upstream.send_to(&echoed, peer).await.unwrap();
-        });
-
-        let err = transport.exchange(&QUERY, addr).await.unwrap_err();
-        server.await.unwrap();
-
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            for r in replies(&query[..n]) {
+                upstream.send_to(&r, peer).await.unwrap();
+            }
+        })
     }
 
-    // A datagram carrying the pending TXID but too short to hold a DNS header
-    // fails the exchange at once rather than holding it until the timeout:
-    // the error is InvalidData, never TimedOut.
-    #[tokio::test]
-    async fn exchange_fails_at_once_on_undersized_reply() {
-        let (upstream, addr) = fake_upstream().await;
-        let transport = DnsTransport::new(1);
+    /// A reply to `query` with QR and `rcode` set and no question section.
+    fn failure_without_question(query: &[u8], rcode: u8) -> Vec<u8> {
+        let mut r = query[..12].to_vec();
+        r[2] |= 0x80;
+        r[3] = rcode;
+        r[5] = 0;
+        r
+    }
 
-        let server = tokio::spawn(async move {
-            let mut query = [0u8; 512];
-            let (_, peer) = upstream.recv_from(&mut query).await.unwrap();
-            upstream.send_to(&query[..4], peer).await.unwrap();
+    fn short_wait_transport() -> DnsTransport {
+        DnsTransport::new(1).with_timeout(Duration::from_millis(200))
+    }
+
+    // Datagrams that carry the pending TXID but are not a reply to the query
+    // (QR clear, too short for a header) are discarded like strays, so a forged
+    // one cannot fail the exchange before the real reply arrives.
+    #[tokio::test]
+    async fn exchange_discards_invalid_replies_and_accepts_the_real_one() {
+        let (upstream, addr) = fake_upstream().await;
+        let server = answer_with(upstream, |q| {
+            let mut qr_clear = reply(q, [q[0], q[1]], 1);
+            qr_clear[2] &= 0x7F;
+            vec![qr_clear, q[..4].to_vec(), reply(q, [q[0], q[1]], 2)]
         });
 
-        let err = transport.exchange(&QUERY, addr).await.unwrap_err();
+        let resp = short_wait_transport().exchange(&QUERY, addr).await.unwrap();
         server.await.unwrap();
 
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(resp.last(), Some(&2), "the real reply is accepted");
+    }
+
+    #[tokio::test]
+    async fn exchange_times_out_when_only_invalid_replies_arrive() {
+        let (upstream, addr) = fake_upstream().await;
+        let server = answer_with(upstream, |q| vec![q[..4].to_vec()]);
+
+        let err = short_wait_transport()
+            .exchange(&QUERY, addr)
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    // A failure reply without a question cannot be tied to the query (RFC 5452
+    // §9.1), so a reply that echoes the question wins over it.
+    #[tokio::test]
+    async fn exchange_prefers_an_echoed_reply_to_a_failure_without_question() {
+        let (upstream, addr) = fake_upstream().await;
+        let server = answer_with(upstream, |q| {
+            vec![failure_without_question(q, 2), reply(q, [q[0], q[1]], 7)]
+        });
+
+        let resp = short_wait_transport().exchange(&QUERY, addr).await.unwrap();
+        server.await.unwrap();
+
+        assert_eq!(resp.last(), Some(&7), "the echoed reply is accepted");
+    }
+
+    // Servers commonly omit the question from failure replies, so when nothing
+    // better arrives such a reply is still the upstream's answer.
+    #[tokio::test]
+    async fn exchange_falls_back_to_a_failure_without_question_at_the_deadline() {
+        let (upstream, addr) = fake_upstream().await;
+        let server = answer_with(upstream, |q| vec![failure_without_question(q, 2)]);
+
+        let resp = short_wait_transport().exchange(&QUERY, addr).await.unwrap();
+        server.await.unwrap();
+
+        assert_eq!(&resp[0..2], &QUERY[0..2], "caller TXID is restored");
+        assert_eq!(resp[3] & 0x0F, 2, "the SERVFAIL is returned");
     }
 
     #[tokio::test(start_paused = true)]

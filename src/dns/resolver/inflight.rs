@@ -28,7 +28,7 @@ impl CoalesceKey {
         // Use get_qname_str() to decode the wire-format QNAME into a human-readable
         // domain string. get_qname() returns raw wire bytes (length-prefixed labels),
         // which when treated as a string produce garbage keys like "\x04host\x04..." .
-        let name = raw_wire.get_qname_str()?.to_lowercase();
+        let name = raw_wire.get_qname_str()?.to_ascii_lowercase();
         let qtype = raw_wire.get_qtype()?;
         let qclass = RawDnsWire::qclass(raw)?;
         Some(Self {
@@ -439,5 +439,17 @@ mod tests {
         );
         assert_eq!(chaos.qclass, 3);
         assert_ne!(internet, chaos);
+    }
+
+    // RFC 4343 §3: names that differ outside ASCII letters are different names and
+    // must not share one upstream resolution.
+    #[test]
+    fn key_folds_only_ascii_letters() {
+        use crate::dns::dns_message::{DnsMessage, RecordType};
+        let key =
+            |name| CoalesceKey::from_wire(&DnsMessage::query(1, name, RecordType::A).to_bytes());
+
+        assert_eq!(key("Coal.TEST"), key("coal.test"));
+        assert_ne!(key("É.test"), key("é.test"));
     }
 }

@@ -5,6 +5,22 @@ use crate::dns::dns_message::{DnsMessage, RecordType, ResponseCode};
 /// Size of the fixed DNS message header (RFC 1035 §4.1.1).
 const HEADER_LEN: usize = 12;
 
+/// How an upstream reply relates to the query it claims to answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyMatch {
+    /// Repeats the query's question: a reply to this query.
+    Echoed,
+    /// Truncated and without a question. Nothing in it is used: it only sends
+    /// the exchange to TCP, where the reply must be complete (RFC 7766 §5).
+    TruncatedWithoutQuestion,
+    /// Reports a failure RCODE without a question. It cannot be tied to the
+    /// query (RFC 5452 §9.1), so an off-path attacker who guesses the TXID can
+    /// forge one; use it only when no echoed reply arrives.
+    FailureWithoutQuestion,
+    /// Not a reply to the query, for the reason given.
+    Invalid(&'static str),
+}
+
 /// A DNS response in raw wire format, stored as a contiguous byte buffer.
 ///
 /// Retaining the raw bytes avoids re-serialising responses on every cache hit.
@@ -26,46 +42,59 @@ impl RawDnsWire {
     /// Checks that this message is a reply to `query`, then overwrites its TXID
     /// with `orig_txid`.
     ///
-    /// `query` is the message as sent upstream. A reply must carry the same TXID,
-    /// have QR set, repeat the query's OPCODE, and repeat its question section
-    /// (names compared case-insensitively, RFC 1035 §7.3, RFC 4343 §3). A reply
-    /// with an empty question section is accepted only when it is truncated or
-    /// its RCODE is neither NOERROR nor NXDOMAIN: such a reply carries no records
-    /// that are used as an answer, and servers commonly omit the question in it.
-    ///
-    /// Any other reply is rejected with `ErrorKind::InvalidData`, so the caller
-    /// treats it as a failed exchange instead of serving or caching it.
+    /// Accepts every reply that [`RawDnsWire::match_reply`] does not find
+    /// [`ReplyMatch::Invalid`], and rejects the rest with
+    /// `ErrorKind::InvalidData` so the caller treats them as a failed exchange
+    /// instead of serving or caching them. A caller that can wait for more
+    /// replies, as over UDP, should prefer an [`ReplyMatch::Echoed`] one.
     pub fn verify_reply_and_restore_transaction_id(
         &mut self,
         query: &[u8],
         orig_txid: &[u8; 2],
     ) -> io::Result<()> {
-        let invalid = |reason: &str| Err(io::Error::new(io::ErrorKind::InvalidData, reason));
-        let reply = &*self.buffer;
+        if let ReplyMatch::Invalid(reason) = Self::match_reply(&self.buffer, query) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+        }
+        self.buffer[0..2].copy_from_slice(orig_txid);
+        Ok(())
+    }
+
+    /// Classifies `reply` against `query`, the message as sent upstream.
+    ///
+    /// A reply must carry the query's TXID, have QR set, and repeat its OPCODE.
+    /// It must also repeat the question section, with names compared
+    /// case-insensitively (RFC 5452 §9.1, RFC 4343 §3). Servers commonly omit
+    /// the question from truncated and failure replies, so those are classified
+    /// separately instead of being rejected outright.
+    pub fn match_reply(reply: &[u8], query: &[u8]) -> ReplyMatch {
         if reply.len() < HEADER_LEN || query.len() < HEADER_LEN {
-            return invalid("upstream reply shorter than a DNS header");
+            return ReplyMatch::Invalid("upstream reply shorter than a DNS header");
         }
         if reply[0..2] != query[0..2] {
-            return invalid("upstream TXID mismatch");
+            return ReplyMatch::Invalid("upstream TXID mismatch");
         }
         // QR is the top bit of the first flags byte, OPCODE the four bits below
         // it (RFC 1035 §4.1.1).
         if reply[2] & 0x80 == 0 {
-            return invalid("upstream reply has QR clear");
+            return ReplyMatch::Invalid("upstream reply has QR clear");
         }
         if reply[2] & 0x78 != query[2] & 0x78 {
-            return invalid("upstream reply OPCODE differs from the query");
+            return ReplyMatch::Invalid("upstream reply OPCODE differs from the query");
         }
-        let reply_qdcount = u16::from_be_bytes([reply[4], reply[5]]);
-        let truncated = reply[2] & 0x02 != 0;
-        let rcode = ResponseCode::from(reply[3] & 0x0F);
-        let carries_answer = matches!(rcode, ResponseCode::NoError | ResponseCode::NameError);
-        let omitted_question = reply_qdcount == 0 && (truncated || !carries_answer);
-        if !omitted_question && !Self::same_question_section(query, reply) {
-            return invalid("upstream reply question differs from the query");
+        if u16::from_be_bytes([reply[4], reply[5]]) == 0 {
+            let truncated = reply[2] & 0x02 != 0;
+            let rcode = ResponseCode::from(reply[3] & 0x0F);
+            if truncated {
+                return ReplyMatch::TruncatedWithoutQuestion;
+            }
+            if !matches!(rcode, ResponseCode::NoError | ResponseCode::NameError) {
+                return ReplyMatch::FailureWithoutQuestion;
+            }
         }
-        self.buffer[0..2].copy_from_slice(orig_txid);
-        Ok(())
+        if !Self::same_question_section(query, reply) {
+            return ReplyMatch::Invalid("upstream reply question differs from the query");
+        }
+        ReplyMatch::Echoed
     }
 
     /// Returns whether `a` and `b` have the same QDCOUNT and question entries,
@@ -435,6 +464,37 @@ impl RawDnsWire {
     pub fn qclass(raw: &[u8]) -> Option<u16> {
         let fixed = Self::first_question_fixed_fields(raw)?;
         Some(u16::from_be_bytes([fixed[2], fixed[3]]))
+    }
+
+    /// Returns the wire-encoded name of the first question in raw DNS wire bytes,
+    /// including its terminal zero label, without allocation.
+    ///
+    /// Returns `None` for malformed input or compression pointers.
+    pub fn question_name(raw: &[u8]) -> Option<&[u8]> {
+        let end = Self::first_question_end(raw)?;
+        Some(&raw[HEADER_LEN..end - 4])
+    }
+
+    /// Spells the first question's name exactly as `qname`, the wire-encoded
+    /// name of the query being answered.
+    ///
+    /// A stored reply carries the spelling of whichever query filled the cache,
+    /// but a response must repeat the asker's question with its case preserved
+    /// (RFC 1035 §2.3.3, RFC 4343 §4). Compression pointers into the question
+    /// pick up the same spelling. Leaves the message unchanged unless its first
+    /// question names the same domain as `qname`, differing at most in ASCII
+    /// letter case.
+    pub fn set_question_name(&mut self, qname: &[u8]) {
+        let Some(end) = Self::first_question_end(&self.buffer) else {
+            return;
+        };
+        let current = &mut self.buffer[HEADER_LEN..end - 4];
+        // Length octets are at most 63 and so never ASCII letters: a
+        // case-insensitive match over the whole encoding also requires the
+        // label boundaries to line up.
+        if current.eq_ignore_ascii_case(qname) {
+            current.copy_from_slice(qname);
+        }
     }
 
     /// Returns the QTYPE and QCLASS bytes that follow the first question's name.
@@ -924,6 +984,28 @@ mod tests {
         truncated[5] = 0;
         truncated[2] |= 0x02;
         assert!(verify(truncated).is_ok());
+    }
+
+    #[test]
+    fn set_question_name_takes_the_asker_spelling() {
+        let asked = DnsMessage::query(1, "wWw.ExAmple.COM", RecordType::A).to_bytes();
+        let mut reply = RawDnsWire::from(reply_to(&upstream_query()));
+        // The stored reply names "Example.com"; only a same-name query rewrites it.
+        reply.set_question_name(RawDnsWire::question_name(&asked).unwrap());
+        assert_eq!(reply.get_qname(), Some(&b"\x07Example\x03com\x00"[..]));
+
+        let asked = DnsMessage::query(1, "eXAMPLE.cOM", RecordType::A).to_bytes();
+        reply.set_question_name(RawDnsWire::question_name(&asked).unwrap());
+        assert_eq!(reply.get_qname(), Some(&b"\x07eXAMPLE\x03cOM\x00"[..]));
+    }
+
+    #[test]
+    fn set_question_name_ignores_a_name_differing_outside_ascii_letters() {
+        let stored = DnsMessage::query(1, "É.test", RecordType::A).to_bytes();
+        let asked = DnsMessage::query(1, "é.test", RecordType::A).to_bytes();
+        let mut reply = RawDnsWire::from(stored.clone());
+        reply.set_question_name(RawDnsWire::question_name(&asked).unwrap());
+        assert_eq!(reply.into_bytes(), stored);
     }
 
     #[test]
