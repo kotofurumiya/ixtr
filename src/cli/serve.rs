@@ -137,12 +137,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 store
             });
-            let resolver = Arc::new(Resolver::Iterative(
+            let resolver = Arc::new(Resolver::Iterative(Box::new(
                 IterativeResolver::default()
                     .with_roots(Arc::clone(&store))
                     .with_upstream_timeout(config.resolver.upstream_timeout())
                     .with_failure_backoff(config.resolver.failure_backoff()),
-            ));
+            )));
             (Some(resolver), Some(store))
         } else {
             (None, None)

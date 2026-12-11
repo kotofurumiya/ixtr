@@ -1,5 +1,6 @@
 use std::future::Future;
 
+pub(crate) mod delegation_cache;
 pub mod fake;
 pub mod forwarding;
 pub mod inflight;
@@ -48,7 +49,7 @@ impl Resolve for NoopResolver {
 /// requiring the caller to know which variant is active at compile time.
 pub enum Resolver {
     Forwarding(ForwardingResolver),
-    Iterative(IterativeResolver),
+    Iterative(Box<IterativeResolver>),
 }
 
 impl Resolve for Resolver {

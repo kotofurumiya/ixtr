@@ -11,6 +11,7 @@ use crate::dns::dns_message::{
 };
 
 use super::Resolve;
+use super::delegation_cache::{CachedDelegation, DelegationCache};
 use super::inflight::{CoalesceKey, CoalesceRole, DEFAULT_FAILURE_BACKOFF, InflightTracker};
 use super::ns_addr_cache::{NsAddrCache, NsAddrLookup};
 use super::root_hints::{RootHintStore, store_with_addrs};
@@ -122,6 +123,15 @@ impl Delegation {
     }
 }
 
+impl From<CachedDelegation> for Delegation {
+    fn from(cached: CachedDelegation) -> Self {
+        Self {
+            addrs: cached.addrs.into(),
+            unresolved: cached.unresolved.into(),
+        }
+    }
+}
+
 /// Resolves DNS queries via iterative name server traversal starting from root hints.
 ///
 /// Unlike `ForwardingResolver`, which delegates resolution to an upstream recursive
@@ -140,6 +150,7 @@ pub struct IterativeResolver {
     transport: DnsTransport,
     inflight: Arc<InflightTracker>,
     ns_addr_cache: NsAddrCache,
+    delegations: DelegationCache,
     max_hops: u8,
     /// Pins specific NS names to fixed addresses.
     ///
@@ -158,6 +169,7 @@ impl Default for IterativeResolver {
             transport: DnsTransport::default(),
             inflight: Arc::new(InflightTracker::default()),
             ns_addr_cache: NsAddrCache::new(DEFAULT_FAILURE_BACKOFF),
+            delegations: DelegationCache::default(),
             max_hops: DEFAULT_MAX_HOPS,
             ns_addrs: HashMap::new(),
         }
@@ -260,7 +272,8 @@ impl IterativeResolver {
             .await
     }
 
-    /// Iteratively resolves `qname`/`qtype` by walking NS delegations from root.
+    /// Iteratively resolves `qname`/`qtype` by walking NS delegations down from
+    /// the closest cached zone cut, or from the root when none is cached.
     ///
     /// `orig_request` is the original client wire message; its TXID is preserved
     /// in the final response so the caller can match it.
@@ -297,12 +310,21 @@ impl IterativeResolver {
             None => return Err(IterativeResolverError::NoNameservers),
         };
 
-        let mut nameservers = Delegation::from_addrs(self.roots.addrs());
+        let cached = self.delegations.closest(qname);
+        // The zone whose servers `nameservers` holds, for judging whether a
+        // referral from them moves down towards `qname`.
+        let mut zone = cached.as_ref().map_or(".".to_string(), |c| c.zone.clone());
+        // Set while `nameservers` still holds a cached delegation that has not
+        // produced a usable response, so a stale entry can be dropped.
+        let mut unconfirmed_cut = cached.as_ref().map(|c| c.zone.clone());
+        // True only while `nameservers` still holds the root hints. Used to
+        // grant root referrals the TLD-bootstrap glue exception below.
+        let mut querying_root = cached.is_none();
+        let mut nameservers = match cached {
+            Some(c) => Delegation::from(c),
+            None => Delegation::from_addrs(self.roots.addrs()),
+        };
         let mut hops_left = hops;
-        // True only while `nameservers` still holds the root hints, i.e. for the
-        // response to the very first query of this call. Used to grant root
-        // referrals the TLD-bootstrap glue exception below.
-        let mut querying_root = true;
 
         loop {
             if hops_left == 0 {
@@ -313,9 +335,26 @@ impl IterativeResolver {
             // Query the name servers in order, stopping at the first response. A
             // server that responds is not asked again at this step, so an
             // unusable response moves on to the next one.
-            let raw = self
+            let raw = match self
                 .query_delegation(&query, &mut nameservers, hops_left, budget)
-                .await?;
+                .await
+            {
+                Ok(raw) => raw,
+                // Every server of a cached delegation failed: the zone may have
+                // moved since it was cached, so forget it and walk from the root.
+                Err(
+                    IterativeResolverError::AllFailed(_) | IterativeResolverError::NoNameservers,
+                ) if unconfirmed_cut.is_some() => {
+                    if let Some(cut) = unconfirmed_cut.take() {
+                        self.delegations.evict(&cut);
+                    }
+                    zone = ".".to_string();
+                    querying_root = true;
+                    nameservers = Delegation::from_addrs(self.roots.addrs());
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
 
             let msg = match DnsMessage::from_bytes(&raw) {
                 Ok(m) => m,
@@ -366,6 +405,19 @@ impl IterativeResolver {
                     if next.is_empty() {
                         return Err(IterativeResolverError::NoNameservers);
                     }
+                    // Only a referral that moves strictly down from the zone
+                    // asked towards `qname` is remembered, so a server cannot
+                    // use one answer to take over a zone above or beside its own.
+                    if descends(&zone, &delegated_zone, qname) {
+                        self.delegations.store(
+                            &delegated_zone,
+                            next.addrs.iter().copied().collect(),
+                            next.unresolved.iter().cloned().collect(),
+                            referral_ttl(&msg, &delegated_zone),
+                        );
+                    }
+                    zone = delegated_zone;
+                    unconfirmed_cut = None;
                     nameservers = next;
                     querying_root = false;
                 }
@@ -740,6 +792,39 @@ pub(crate) fn is_in_bailiwick(ns_name: &str, delegated_zone: &str) -> bool {
         return true;
     }
     ns == zone || ns.ends_with(&format!(".{zone}"))
+}
+
+/// Whether a referral to `child` from the servers of `parent` is a step down
+/// towards `qname`: `child` lies strictly below `parent`, and `qname` lies in
+/// `child`.
+fn descends(parent: &str, child: &str, qname: &str) -> bool {
+    let parent = parent.trim_end_matches('.');
+    let child = child.trim_end_matches('.');
+    let parent = if parent.is_empty() { "." } else { parent };
+    !child.is_empty()
+        && !child.eq_ignore_ascii_case(parent)
+        && is_in_bailiwick(child, parent)
+        && is_in_bailiwick(qname.trim_end_matches('.'), child)
+}
+
+/// How long the delegation in `referral` may be reused: the smallest TTL among
+/// its NS records for `zone`.
+fn referral_ttl(referral: &DnsMessage, zone: &str) -> Duration {
+    let zone = zone.trim_end_matches('.');
+    let ttl = referral
+        .authority
+        .iter()
+        .filter(|rr| rr.record_type == RecordType::NS)
+        .filter(|rr| {
+            rr.name
+                .to_string()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(zone)
+        })
+        .map(|rr| rr.ttl)
+        .min()
+        .unwrap_or(0);
+    Duration::from_secs(u64::from(ttl))
 }
 
 /// Whether glue for `ns_name` in a referral to `delegated_zone` may be trusted.
@@ -1163,5 +1248,138 @@ mod tests {
         let response = vec![0x00, 0x00, 0x81, 0x80];
         let patched = restore_client_txid(response, &request).unwrap();
         assert_eq!(&patched[0..2], &[0xAB, 0xCD]);
+    }
+
+    #[test]
+    fn descends_accepts_a_step_down_towards_qname() {
+        assert!(descends(".", "com.", "www.example.com"));
+        assert!(descends("com", "example.com", "www.example.com."));
+        assert!(descends("com", "example.com", "example.com"));
+    }
+
+    #[test]
+    fn descends_rejects_referrals_up_sideways_or_away_from_qname() {
+        // Upward or same-level: a server must not re-delegate its own parent.
+        assert!(!descends("example.com", "com", "www.example.com"));
+        assert!(!descends("example.com", "example.com", "www.example.com"));
+        // Sideways: a zone outside the one asked.
+        assert!(!descends("example.com", "other.net", "www.example.com"));
+        // A zone that does not contain the name being resolved.
+        assert!(!descends("com", "other.com", "www.example.com"));
+    }
+
+    #[test]
+    fn referral_ttl_takes_the_smallest_ns_ttl_of_the_zone() {
+        let mut short = ns_rr("example.com", "ns2.example.com");
+        short.ttl = 60;
+        let mut unrelated = ns_rr("other.com", "ns1.other.com");
+        unrelated.ttl = 5;
+        let msg = make_msg(
+            ResponseCode::NoError,
+            vec![],
+            vec![ns_rr("example.com", "ns1.example.com"), short, unrelated],
+            vec![],
+        );
+        assert_eq!(referral_ttl(&msg, "example.com."), Duration::from_secs(60));
+    }
+
+    /// Runs a name server on a loopback port that answers each query with what
+    /// `respond` builds from it and the number of queries it has received so
+    /// far, counting this one.
+    async fn spawn_server(
+        respond: impl Fn(&DnsMessage, usize) -> DnsMessage + Send + 'static,
+    ) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                let Ok(query) = DnsMessage::from_bytes(&buf[..n]) else {
+                    continue;
+                };
+                let nth = seen.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut reply = respond(&query, nth);
+                reply.header.id = query.header.id;
+                reply.header.question_count = query.questions.len() as u16;
+                reply.questions = query.questions.clone();
+                let _ = sock.send_to(&reply.to_bytes(), peer).await;
+            }
+        });
+        (addr, count)
+    }
+
+    fn referral_to_example_test() -> DnsMessage {
+        make_msg(
+            ResponseCode::NoError,
+            vec![],
+            vec![ns_rr("example.test", "ns1.example.test")],
+            vec![],
+        )
+    }
+
+    fn answer_for(query: &DnsMessage) -> DnsMessage {
+        let name = query.questions[0].name.to_string();
+        make_msg(
+            ResponseCode::NoError,
+            vec![a_rr(&name, [192, 0, 2, 1])],
+            vec![],
+            vec![],
+        )
+    }
+
+    async fn resolve(resolver: &IterativeResolver, id: u16, name: &str) -> Option<DnsMessage> {
+        let query = DnsMessage::query(id, name, RecordType::A).to_bytes();
+        let raw = resolver.forward_inner(&query).await.ok()?;
+        DnsMessage::from_bytes(&raw).ok()
+    }
+
+    #[tokio::test]
+    async fn later_queries_start_at_the_cached_delegation() {
+        use std::sync::atomic::Ordering;
+        let (root, root_queries) = spawn_server(|_, _| referral_to_example_test()).await;
+        let (leaf, leaf_queries) = spawn_server(|q, _| answer_for(q)).await;
+        let resolver = IterativeResolver::default()
+            .with_root_hints(vec![root])
+            .with_ns_addrs([("ns1.example.test", leaf)]);
+
+        for (id, name) in [
+            (1, "a.example.test"),
+            (2, "b.example.test"),
+            (3, "c.example.test"),
+        ] {
+            let msg = resolve(&resolver, id, name).await.expect("answer");
+            assert_eq!(msg.answers.len(), 1, "{name}");
+        }
+
+        assert_eq!(root_queries.load(Ordering::SeqCst), 1);
+        assert_eq!(leaf_queries.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn cached_delegation_whose_servers_fail_is_walked_again_from_root() {
+        use std::sync::atomic::Ordering;
+        let (root, root_queries) = spawn_server(|_, _| referral_to_example_test()).await;
+        // Answers the first resolution only, then refuses, as a server that
+        // stopped serving the zone would.
+        let (leaf, _) = spawn_server(|q, nth| {
+            if nth == 1 {
+                answer_for(q)
+            } else {
+                make_msg(ResponseCode::Refused, vec![], vec![], vec![])
+            }
+        })
+        .await;
+        let resolver = IterativeResolver::default()
+            .with_root_hints(vec![root])
+            .with_ns_addrs([("ns1.example.test", leaf)]);
+
+        assert!(resolve(&resolver, 1, "a.example.test").await.is_some());
+        assert_eq!(root_queries.load(Ordering::SeqCst), 1);
+
+        assert!(resolve(&resolver, 2, "b.example.test").await.is_none());
+        assert_eq!(root_queries.load(Ordering::SeqCst), 2);
     }
 }
