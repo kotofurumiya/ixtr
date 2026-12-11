@@ -460,7 +460,7 @@ mod tests {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let store = Arc::new(DnsStoreMemory::with_config(DnsStoreConfig {
             clock: clock.clone(),
-            max_entries: 100,
+            max_bytes: 1024 * 1024,
         }));
         let registry = Arc::new(ServiceRegistry::new(Arc::clone(&logger)));
         AppState {

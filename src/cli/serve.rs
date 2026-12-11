@@ -11,7 +11,7 @@ use crate::dns::dnssec::{DnssecValidator, StandardDnssecValidator};
 use crate::dns::resolver::{IterativeResolver, Resolver, RootHintStore};
 use crate::server::context::AppContext;
 use crate::server::dns_metrics::{
-    self, DNS_CACHE_ENTRIES, DNS_CACHE_INSERT_REJECTED, DNS_RECORD_COUNT, DNS_ZONE_COUNT,
+    self, DNS_CACHE_ENTRIES, DNS_CACHE_EVICTIONS, DNS_RECORD_COUNT, DNS_ZONE_COUNT,
 };
 use crate::server::dns_server::{IxtrServer, IxtrServerOpts};
 use crate::server::store::{DnsStore, DnsStoreMemory};
@@ -123,9 +123,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     metrics_handle.register_observable_gauge(&DNS_CACHE_ENTRIES, &[], move || {
         store_for_cache_entries.len() as f64
     });
-    let store_for_insert_rejected = Arc::clone(&mem_store);
-    metrics_handle.register_observable_counter(&DNS_CACHE_INSERT_REJECTED, &[], move || {
-        store_for_insert_rejected.insert_rejected()
+    let store_for_evictions = Arc::clone(&mem_store);
+    metrics_handle.register_observable_counter(&DNS_CACHE_EVICTIONS, &[], move || {
+        store_for_evictions.evictions()
     });
     // Seeds every counter/histogram series at zero so /metrics lists
     // the full set of known metrics from process startup, not only

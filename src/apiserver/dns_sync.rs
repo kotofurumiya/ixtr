@@ -170,7 +170,7 @@ mod tests {
         let registry = Arc::new(ServiceRegistry::new(Arc::new(NoopLogger)));
         let store = Arc::new(DnsStoreMemory::with_config(DnsStoreConfig {
             clock: FakeClock::new(0),
-            max_entries: 100,
+            max_bytes: 1024 * 1024,
         }));
         ServiceDnsSync::new(registry, store)
     }

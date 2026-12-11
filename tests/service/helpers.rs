@@ -99,7 +99,7 @@ pub async fn spawn_with_fake_clock(start_millis: u64) -> TestApiServer<FakeClock
     let clock = FakeClock::new(start_millis);
     let store = Arc::new(DnsStoreMemory::with_config(DnsStoreConfig {
         clock: clock.clone(),
-        max_entries: 1_000,
+        max_bytes: 1024 * 1024,
     }));
     let config = test_server_config();
     let opts = ApiServerOpts::new(&config, Arc::new(ZoneRegistry::new(Arc::new(NoopLogger))))

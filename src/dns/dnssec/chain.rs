@@ -482,7 +482,7 @@ mod tests {
         let store = Arc::new(DnsStoreMemory::with_config(
             crate::server::store::DnsStoreConfig {
                 clock: clock.clone(),
-                max_entries: 1024,
+                max_bytes: 1024 * 1024,
             },
         ));
         (clock, store)

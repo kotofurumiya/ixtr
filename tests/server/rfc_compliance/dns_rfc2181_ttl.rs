@@ -168,7 +168,7 @@ async fn rfc2181_cached_entry_expires_after_ttl() {
     let clock = FakeClock::new(0);
     let store = Arc::new(DnsStoreMemory::with_config(DnsStoreConfig {
         clock: clock.clone(),
-        max_entries: 1000,
+        max_bytes: 1024 * 1024,
     }));
     insert_a_record_with_ttl(&*store, "expiring.test", [9, 9, 9, 9], TTL_SECS);
     let (udp_addr, _tcp_addr) =

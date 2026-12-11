@@ -129,7 +129,7 @@ async fn rfc2308_negative_cache_ttl_from_soa_minimum() {
     let clock = FakeClock::new(0);
     let store = Arc::new(DnsStoreMemory::with_config(DnsStoreConfig {
         clock: clock.clone(),
-        max_entries: 1000,
+        max_bytes: 1024 * 1024,
     }));
 
     // SOA TTL=300, MINIMUM=30; effective negative TTL = min(300, 30) = 30.

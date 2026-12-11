@@ -12,8 +12,9 @@ use crate::utils::time::{Clock, RealClock};
 // Re-export the unified lookup result from dns_cache.
 pub use super::dns_cache::LookupResult;
 
-/// Default entry limit when none is specified.
-const DEFAULT_MAX_ENTRIES: usize = 10_000;
+/// Default byte budget for cached answers: room for roughly a million
+/// typical responses.
+const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// A cache write operation. Named fields prevent the argument-order errors that
 /// plagued the old `store_*` API.
@@ -99,25 +100,24 @@ pub trait DnsStore: Send + Sync + 'static {
 /// Configuration for [`DnsStoreMemory`].
 pub struct DnsStoreConfig<C: Clock> {
     pub clock: C,
-    /// Upper bound on the number of cache entries held simultaneously.
-    pub max_entries: usize,
+    /// Approximate bytes of cached answers held at once; see
+    /// [`DnsCacheConfig::max_bytes`].
+    pub max_bytes: usize,
 }
 
 /// In-memory [`DnsStore`] backed by [`DnsCacheMemory`].
 ///
-/// Reads acquire only a shared read lock on the active buffer; writers never
-/// touch that buffer during a read window, so concurrent reads see zero write
-/// contention. See [`DnsCacheMemory`] for the two-phase write protocol.
+/// See [`DnsCacheMemory`] for how it locks and what it evicts.
 pub struct DnsStoreMemory<C: Clock + Send + Sync + 'static> {
     inner: DnsCacheMemory<C>,
 }
 
 impl DnsStoreMemory<RealClock> {
-    /// Creates a store with the real system clock and the default entry limit.
+    /// Creates a store with the real system clock and the default byte budget.
     pub fn new() -> Self {
         Self::with_config(DnsStoreConfig {
             clock: RealClock,
-            max_entries: DEFAULT_MAX_ENTRIES,
+            max_bytes: DEFAULT_MAX_BYTES,
         })
     }
 }
@@ -130,7 +130,7 @@ impl<C: Clock + Send + Sync + 'static> DnsStoreMemory<C> {
         Self {
             inner: DnsCacheMemory::with_config(DnsCacheConfig {
                 clock: config.clock,
-                max_entries: config.max_entries,
+                max_bytes: config.max_bytes,
             }),
         }
     }
@@ -197,7 +197,7 @@ impl<C: Clock + Send + Sync + 'static> DnsStoreMemory<C> {
         });
     }
 
-    /// Number of entries currently held (positive, NXDOMAIN, and NODATA combined).
+    /// Number of names with at least one cached entry.
     pub fn len(&self) -> usize {
         self.inner.len()
     }
@@ -207,10 +207,9 @@ impl<C: Clock + Send + Sync + 'static> DnsStoreMemory<C> {
         self.inner.is_empty()
     }
 
-    /// Cumulative count of new-key inserts rejected because the cache was
-    /// at its configured entry limit. See [`DnsCacheMemory::insert_rejected`].
-    pub fn insert_rejected(&self) -> u64 {
-        self.inner.insert_rejected()
+    /// Cumulative count of names evicted to stay within the byte budget.
+    pub fn evictions(&self) -> u64 {
+        self.inner.evictions()
     }
 
     /// Runs a cleanup loop that removes expired entries on the given interval.
@@ -323,7 +322,7 @@ mod tests {
     fn make_store_with_clock(clock: FakeClock) -> DnsStoreMemory<FakeClock> {
         DnsStoreMemory::with_config(DnsStoreConfig {
             clock,
-            max_entries: 100,
+            max_bytes: 1024 * 1024,
         })
     }
 
@@ -553,10 +552,11 @@ mod tests {
     }
 
     #[test]
-    fn len_and_insert_rejected_forward_to_the_inner_cache() {
+    fn len_and_evictions_forward_to_the_inner_cache() {
+        // Room for one small answer, so the second evicts the first.
         let store = DnsStoreMemory::with_config(DnsStoreConfig {
             clock: RealClock,
-            max_entries: 1,
+            max_bytes: 250,
         });
         assert!(store.is_empty());
 
@@ -568,7 +568,7 @@ mod tests {
             Some(300),
         );
         assert_eq!(store.len(), 1);
-        assert_eq!(store.insert_rejected(), 0);
+        assert_eq!(store.evictions(), 0);
 
         store_positive(
             &store,
@@ -578,7 +578,7 @@ mod tests {
             Some(300),
         );
         assert_eq!(store.len(), 1);
-        assert_eq!(store.insert_rejected(), 1);
+        assert_eq!(store.evictions(), 1);
     }
 
     #[test]

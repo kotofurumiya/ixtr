@@ -424,7 +424,7 @@ mod tests {
         let clock = FakeClock::new(0);
         let store = DnsStoreMemory::with_config(DnsStoreConfig {
             clock: clock.clone(),
-            max_entries: 1024,
+            max_bytes: 1024 * 1024,
         });
         let questions = make_query_questions("example.com", RecordType::A);
         // Record has TTL=300 in the wire, but we override cache retention to 10s.
@@ -466,7 +466,7 @@ mod tests {
         let clock = FakeClock::new(0);
         let store = DnsStoreMemory::with_config(DnsStoreConfig {
             clock: clock.clone(),
-            max_entries: 1024,
+            max_bytes: 1024 * 1024,
         });
         let questions = make_query_questions("gone.example.com", RecordType::A);
         // The SOA allows 60s without an override. We override to 5s.
@@ -508,7 +508,7 @@ mod tests {
         let clock = FakeClock::new(0);
         let store = DnsStoreMemory::with_config(DnsStoreConfig {
             clock: clock.clone(),
-            max_entries: 1024,
+            max_bytes: 1024 * 1024,
         });
         let questions = make_query_questions("example.com", RecordType::AAAA);
         // NODATA response (NOERROR, no answers). Override cache retention to 7s.
@@ -550,7 +550,7 @@ mod tests {
         let clock = FakeClock::new(0);
         let store = DnsStoreMemory::with_config(DnsStoreConfig {
             clock: clock.clone(),
-            max_entries: 1024,
+            max_bytes: 1024 * 1024,
         });
         let questions = make_query_questions("gone.example.com", RecordType::A);
         let upstream = build_nxdomain_response("gone.example.com", RecordType::A);
@@ -583,7 +583,7 @@ mod tests {
         let clock = FakeClock::new(0);
         let store = DnsStoreMemory::with_config(DnsStoreConfig {
             clock: clock.clone(),
-            max_entries: 1024,
+            max_bytes: 1024 * 1024,
         });
         let questions = make_query_questions("example.com", RecordType::A);
         // Record TTL in the wire is 300s.
@@ -619,7 +619,7 @@ mod tests {
         let clock = FakeClock::new(0);
         let store = DnsStoreMemory::with_config(DnsStoreConfig {
             clock: clock.clone(),
-            max_entries: 1024,
+            max_bytes: 1024 * 1024,
         });
         write_upstream_to_cache(
             &store,

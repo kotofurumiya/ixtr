@@ -70,7 +70,7 @@ async fn cache_ttl_expiry() {
 
     let store = Arc::new(DnsStoreMemory::with_config(DnsStoreConfig {
         clock: clock.clone(),
-        max_entries: 10_000,
+        max_bytes: 1024 * 1024,
     }));
 
     // Build response with a 60-second TTL.
@@ -177,7 +177,7 @@ async fn cache_hit_ttl_decrements_with_elapsed_time() {
 
     let store = Arc::new(DnsStoreMemory::with_config(DnsStoreConfig {
         clock: clock.clone(),
-        max_entries: 10_000,
+        max_bytes: 1024 * 1024,
     }));
 
     let fake_resp = DnsMessage::a_response(FIXED_ID, "decay.test", [9, 9, 9, 9], 100).to_bytes();
