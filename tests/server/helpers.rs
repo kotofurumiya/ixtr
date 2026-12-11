@@ -11,6 +11,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 
 use ixtr::config::server_config::{IxtrServerConfig, TcpConfig, UdpConfig};
 use ixtr::dns::dns_message::{
@@ -120,6 +121,46 @@ pub async fn spawn_with_resolver<R: Resolve>(
         udp_addr,
         tcp_addr,
         store,
+    }
+}
+
+/// A server running the production UDP and TCP listeners, which serve
+/// positive cache hits through the UDP fastpath that [`TestServer`] bypasses.
+/// The listeners stop when this value is dropped.
+pub struct ListenerServer {
+    pub udp_addr: SocketAddr,
+    pub tcp_addr: SocketAddr,
+    shutdown: watch::Sender<bool>,
+}
+
+impl Drop for ListenerServer {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+    }
+}
+
+/// Starts the production listeners with the injected resolver (recursive
+/// mode), backed by `store`.
+pub async fn spawn_listener_with_resolver<R: Resolve>(
+    store: Arc<DnsStoreMemory<RealClock>>,
+    resolver: Arc<R>,
+) -> ListenerServer {
+    let config = test_config();
+    let opts = IxtrServerOpts::new(&config, Arc::new(ZoneRegistry::new(Arc::new(NoopLogger))))
+        .with_store(store)
+        .with_logger(Arc::new(NoopLogger))
+        .with_resolver(resolver);
+    let bound = IxtrServer::new_with_opts(opts)
+        .bind()
+        .await
+        .expect("failed to bind DNS listeners");
+    let (udp_addr, tcp_addr) = (bound.udp_addr(), bound.tcp_addr());
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    tokio::spawn(bound.serve(shutdown_rx));
+    ListenerServer {
+        udp_addr,
+        tcp_addr,
+        shutdown,
     }
 }
 
