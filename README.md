@@ -192,8 +192,6 @@ Compose.
 | `IXTR_RESOLVER_UPSTREAM_TIMEOUT_MS` | `5000` | How long each upstream exchange waits for a reply (milliseconds) |
 | `IXTR_RESOLVER_FAILURE_CACHE_SEC` | `5` | How long a query that failed upstream (timeout or unusable reply) is answered with SERVFAIL without going upstream again, after its first failure (seconds). Each consecutive failure doubles the duration up to `IXTR_RESOLVER_FAILURE_CACHE_MAX_SEC` (RFC 9520) |
 | `IXTR_RESOLVER_FAILURE_CACHE_MAX_SEC` | `300` | Longest failure cache duration (seconds, capped at 300 per RFC 9520) |
-| `IXTR_RESOLVER_SOCKET_POOL_PER_THREAD` | `8` | Upstream UDP sockets per thread, per upstream server |
-| `IXTR_RESOLVER_SOCKET_POOL_MAX` | *(unlimited)* | Hard cap on total upstream sockets (forwarding mode only) |
 | `IXTR_RESOLVER_ROOT_HINTS_PATH` | *(none)* | File path or HTTP(S) URL to an RFC 1035 zone file listing root hints; required when `IXTR_RESOLVER_MODE=iterative`, ignored otherwise. Read once at startup; priming queries (RFC 9609) keep the list current afterwards |
 | `IXTR_UDP_CONCURRENT_MAX` | `4096` | Max UDP queries processed at once outside the receive loop (cache hits on the fast path are not counted); queries beyond it are dropped |
 | `IXTR_UDP_READ_TIMEOUT_MS` | `500` | UDP read timeout in milliseconds |

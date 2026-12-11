@@ -113,7 +113,7 @@ impl IxtrServerOpts {
         ));
         let ctx = Arc::new(AppContext::new(Arc::clone(&logger)));
         let store = Arc::new(DnsStoreMemory::new());
-        let resolver = config.resolver.build(&logger, config.udp.worker_threads);
+        let resolver = config.resolver.build(&logger);
 
         let n = config.udp.worker_threads;
         Self {

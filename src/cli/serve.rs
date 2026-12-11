@@ -122,7 +122,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (iterative_resolver, root_hints): (Option<Arc<Resolver>>, Option<Arc<RootHintStore>>) =
         if config.resolver.mode == ResolverMode::Iterative {
             let path = config.resolver.root_hints_path.as_deref().unwrap(); // validated above
-            let pool = config.resolver.socket_pool_per_thread;
             let logger_ref = Arc::clone(&dns_logger);
             let store = rt.block_on(async {
                 let store = Arc::new(RootHintStore::new());
@@ -139,7 +138,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 store
             });
             let resolver = Arc::new(Resolver::Iterative(
-                IterativeResolver::new(pool)
+                IterativeResolver::default()
                     .with_roots(Arc::clone(&store))
                     .with_upstream_timeout(config.resolver.upstream_timeout())
                     .with_failure_backoff(config.resolver.failure_backoff()),
@@ -197,8 +196,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Keep the iterative resolver's root servers current (RFC 9609 priming).
     // Resolution starts from the loaded hints while the first priming runs.
     if let Some(store) = root_hints {
-        let transport = DnsTransport::new(config.resolver.socket_pool_per_thread)
-            .with_timeout(config.resolver.upstream_timeout());
+        let transport = DnsTransport::default().with_timeout(config.resolver.upstream_timeout());
         let logger = Arc::clone(&dns_logger);
         let rx_priming = shutdown_rx.clone();
         rt.spawn(async move {

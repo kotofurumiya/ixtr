@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -10,7 +8,6 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::dns::dns_message::wire::{RawDnsWire, ReplyMatch};
-use crate::utils::container::Pool;
 
 /// Time to wait for an upstream reply when no other timeout is configured.
 pub(crate) const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
@@ -19,38 +16,31 @@ const INITIAL_BUF_SIZE: usize = 4096;
 /// Maximum DNS message size per RFC 1035 §2.3.4; used as fallback buffer.
 const MAX_BUF_SIZE: usize = 65535;
 
-thread_local! {
-    // One Pool<UdpSocket> per upstream address, per OS thread.
-    // Pools are created lazily on first use and never shared across threads,
-    // eliminating cross-thread lock contention on socket acquire/release.
-    static UPSTREAM_POOLS: RefCell<HashMap<SocketAddr, Pool<UdpSocket>>>
-        = RefCell::new(HashMap::new());
-}
-
 /// Low-level DNS wire transport: UDP with TCP fallback.
 ///
-/// Manages a thread-local pool of UDP sockets, one pool per upstream address
-/// per OS thread, so that socket acquisition never contends across threads.
-/// TCP connections are short-lived (one per query) and bypass the pool.
+/// Every exchange opens its own socket and closes it when the exchange ends.
+/// Each UDP query therefore leaves from a source port the OS picked for that
+/// query alone, which an off-path attacker has to guess along with the
+/// transaction ID to forge a reply (RFC 5452 §9.2).
 #[derive(Clone, Copy)]
 pub struct DnsTransport {
-    pub(crate) pool_size_per_thread: usize,
     /// How long one exchange waits for each upstream reply, and for each step
     /// of a TCP exchange.
     pub(crate) timeout: Duration,
 }
 
-impl DnsTransport {
-    pub fn new(pool_size_per_thread: usize) -> Self {
+impl Default for DnsTransport {
+    fn default() -> Self {
         Self {
-            pool_size_per_thread,
             timeout: DEFAULT_UPSTREAM_TIMEOUT,
         }
     }
+}
 
+impl DnsTransport {
     /// Sets how long one exchange waits for each upstream reply.
     pub fn with_timeout(self, timeout: Duration) -> Self {
-        Self { timeout, ..self }
+        Self { timeout }
     }
 
     /// Sends `request` to `target` and returns the DNS response wire bytes.
@@ -77,48 +67,17 @@ impl DnsTransport {
         let mut fwd_req = request.to_vec();
         fwd_req[0..2].copy_from_slice(&fwd_txid);
 
-        let pool = self.pool_for(target);
-        let mut guard = pool.acquire().await;
+        let sock = UdpSocket::from_std(Self::bind_socket(target)?)?;
+        // connect() makes the kernel drop datagrams from any other address.
+        sock.connect(target).await?;
 
-        // Lazily bind and connect on first use; connect() restricts packets to `target`.
-        if guard.get().is_none() {
-            let std_sock = Self::bind_socket(target)?;
-            let s = UdpSocket::from_std(std_sock)?;
-            s.connect(target).await?;
-            guard.put(s);
-        }
-        let sock = guard.get_mut().unwrap();
-
-        if let Err(e) = sock.send(&fwd_req).await {
-            guard.invalidate();
-            return Err(e);
-        }
-
-        let buf = match Self::recv_reply(sock, INITIAL_BUF_SIZE, &fwd_req, self.timeout).await {
-            Ok(buf) => buf,
-            Err(e) => {
-                if e.kind() != io::ErrorKind::TimedOut {
-                    guard.invalidate();
-                }
-                return Err(e);
-            }
-        };
+        sock.send(&fwd_req).await?;
+        let buf = Self::recv_reply(&sock, INITIAL_BUF_SIZE, &fwd_req, self.timeout).await?;
 
         // Buffer completely filled: possible OS truncation; resend for full response.
         let buf = if buf.len() == INITIAL_BUF_SIZE {
-            if let Err(e) = sock.send(&fwd_req).await {
-                guard.invalidate();
-                return Err(e);
-            }
-            match Self::recv_reply(sock, MAX_BUF_SIZE, &fwd_req, self.timeout).await {
-                Ok(buf) => buf,
-                Err(e) => {
-                    if e.kind() != io::ErrorKind::TimedOut {
-                        guard.invalidate();
-                    }
-                    return Err(e);
-                }
-            }
+            sock.send(&fwd_req).await?;
+            Self::recv_reply(&sock, MAX_BUF_SIZE, &fwd_req, self.timeout).await?
         } else {
             buf
         };
@@ -137,8 +96,7 @@ impl DnsTransport {
     /// Receives the reply to `fwd_req` on `sock`, into a buffer of `buf_size` bytes.
     ///
     /// Datagrams that are not a reply to `fwd_req` are discarded and the wait
-    /// continues. A late reply to an earlier query on the same pooled socket
-    /// therefore never fails the current query, and neither does a forged one.
+    /// continues, so a forged reply never fails the query.
     /// A failure reply without a question cannot be tied to the query (RFC 5452
     /// §9.1): it is kept, but only returned if no reply echoing the question
     /// arrives before `wait` elapses. A datagram that fills the buffer is
@@ -248,18 +206,6 @@ impl DnsTransport {
         Ok(wire.into_bytes())
     }
 
-    /// Returns the thread-local pool for `target`, creating it lazily on first access.
-    fn pool_for(&self, target: SocketAddr) -> Pool<UdpSocket> {
-        let size = self.pool_size_per_thread;
-        UPSTREAM_POOLS.with(|pools| {
-            pools
-                .borrow_mut()
-                .entry(target)
-                .or_insert_with(|| Pool::new(size))
-                .clone()
-        })
-    }
-
     /// Binds a non-blocking UDP socket to an ephemeral port that no other
     /// socket holds.
     ///
@@ -287,7 +233,7 @@ impl DnsTransport {
 
 #[cfg(test)]
 mod tests {
-    use tokio::sync::oneshot;
+    use std::collections::HashSet;
 
     use super::*;
 
@@ -352,59 +298,36 @@ mod tests {
         assert_eq!(resp.last(), Some(&2), "the matching reply is accepted");
     }
 
-    // A losing exchange in an upstream race is dropped while it waits, which
-    // returns its socket to the pool with the reply still in flight. The next
-    // exchange on that socket must not mistake that reply for its own.
-    //
-    // The late reply must reach the socket before the second exchange's reply.
-    // Both leave the same upstream socket for the same client socket in that
-    // order, and loopback delivers them in order on the platforms this runs on.
+    // Each exchange must leave from a port picked for it alone (RFC 5452
+    // §9.2). Sequential exchanges are the case a reused socket would reveal:
+    // they would all share its port. The OS may hand out a freed port again,
+    // so the test only requires that the ports are not all the same.
     #[tokio::test]
-    async fn exchange_ignores_late_reply_to_cancelled_exchange() {
+    async fn sequential_exchanges_leave_from_fresh_source_ports() {
+        const EXCHANGES: usize = 4;
         let (upstream, addr) = fake_upstream().await;
-        let transport = DnsTransport::new(1);
-
-        let (first_received_tx, first_received_rx) = oneshot::channel();
         let server = tokio::spawn(async move {
-            let mut first = [0u8; 512];
-            let (n1, _) = upstream.recv_from(&mut first).await.unwrap();
-            first_received_tx.send(()).unwrap();
-            // The second query only arrives after the first exchange is gone,
-            // so answering both now makes the first answer a late one.
-            let mut second = [0u8; 512];
-            let (n2, peer) = upstream.recv_from(&mut second).await.unwrap();
-            let (first, second) = (&first[..n1], &second[..n2]);
-            upstream
-                .send_to(&reply(first, [first[0], first[1]], 1), peer)
-                .await
-                .unwrap();
-            upstream
-                .send_to(&reply(second, [second[0], second[1]], 2), peer)
-                .await
-                .unwrap();
-            first[0..2] == second[0..2]
+            let mut ports = HashSet::new();
+            let mut query = [0u8; 512];
+            for _ in 0..EXCHANGES {
+                let (n, peer) = upstream.recv_from(&mut query).await.unwrap();
+                ports.insert(peer.port());
+                let q = &query[..n];
+                upstream
+                    .send_to(&reply(q, [q[0], q[1]], 1), peer)
+                    .await
+                    .unwrap();
+            }
+            ports
         });
 
-        // Cancel the first exchange once the upstream has its query, as the
-        // forwarding race does to a losing upstream.
-        tokio::select! {
-            _ = transport.exchange(&QUERY, addr) => panic!("first exchange got no reply to finish on"),
-            _ = first_received_rx => {}
+        let transport = DnsTransport::default();
+        for _ in 0..EXCHANGES {
+            transport.exchange(&QUERY, addr).await.unwrap();
         }
+        let ports = server.await.unwrap();
 
-        let resp = transport.exchange(&QUERY, addr).await.unwrap();
-        let txids_collided = server.await.unwrap();
-
-        assert_eq!(&resp[0..2], &QUERY[0..2], "caller TXID is restored");
-        // The upstream TXID is random. If the second exchange draws the same
-        // one as the first, the late reply is indistinguishable from its own
-        // reply and accepting it is correct.
-        let expected_marker = if txids_collided { 1 } else { 2 };
-        assert_eq!(
-            resp.last(),
-            Some(&expected_marker),
-            "the late reply is discarded"
-        );
+        assert!(ports.len() > 1, "every exchange used port {ports:?}");
     }
 
     /// Answers the first query it receives with each of `replies(query)` in
@@ -432,7 +355,7 @@ mod tests {
     }
 
     fn short_wait_transport() -> DnsTransport {
-        DnsTransport::new(1).with_timeout(Duration::from_millis(200))
+        DnsTransport::default().with_timeout(Duration::from_millis(200))
     }
 
     // Datagrams that carry the pending TXID but are not a reply to the query
@@ -499,10 +422,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn exchange_times_out_after_configured_wait() {
         let (_upstream, addr) = fake_upstream().await;
-        let transport = DnsTransport {
-            timeout: Duration::from_millis(300),
-            ..DnsTransport::new(1)
-        };
+        let transport = DnsTransport::default().with_timeout(Duration::from_millis(300));
 
         let started = Instant::now();
         let err = transport.exchange(&QUERY, addr).await.unwrap_err();

@@ -73,7 +73,7 @@ async fn additional_section_not_cached() {
 
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
     let resolver_store = Arc::new(DnsStoreMemory::new());
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::clone(&resolver_store), resolver).await;
 
     let query = DnsMessage::query(0x0001, "legit.iter.test", RecordType::A).to_bytes();
@@ -138,7 +138,7 @@ async fn cname_injection_in_additional_not_cached() {
 
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
     let resolver_store = Arc::new(DnsStoreMemory::new());
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::clone(&resolver_store), resolver).await;
 
     helpers::udp_query(
@@ -259,7 +259,7 @@ async fn oob_glue_not_followed() {
     // poisoned OOB glue is the only path that could produce an answer.
     let resolver_store = Arc::new(DnsStoreMemory::new());
     let resolver = Arc::new(
-        IterativeResolver::new(1)
+        IterativeResolver::default()
             .with_root_hints(vec![root.udp_addr])
             .with_ns_addrs([("ns1.mid.test", mid.udp_addr)]),
     );
@@ -300,7 +300,7 @@ async fn txid_isolation_under_concurrent_queries() {
     );
 
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
-    let resolver = Arc::new(IterativeResolver::new(4).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::new(DnsStoreMemory::new()), resolver).await;
 
     let queries: Vec<Vec<u8>> = (1u16..=5)
@@ -368,7 +368,7 @@ async fn cname_target_nxdomain() {
     // missing.cname.test is intentionally absent → auth returns NXDOMAIN.
 
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::new(DnsStoreMemory::new()), resolver).await;
 
     let query = DnsMessage::query(0x0001, "alias.cname.test", RecordType::A).to_bytes();
@@ -479,7 +479,7 @@ async fn glueless_referral_fan_out_is_bounded() {
     })
     .await;
 
-    let resolver = IterativeResolver::new(1).with_root_hints(vec![addr]);
+    let resolver = IterativeResolver::default().with_root_hints(vec![addr]);
     let query = DnsMessage::query(0x0001, "www.victim.test", RecordType::A).to_bytes();
     let result = resolver.forward(&query).await;
 
@@ -520,7 +520,7 @@ async fn glueless_ns_address_is_reused_across_queries() {
     })
     .await;
 
-    let resolver = IterativeResolver::new(1)
+    let resolver = IterativeResolver::default()
         .with_root_hints(vec![addr])
         .with_upstream_timeout(Duration::from_millis(50));
     for (id, qname) in [(1, "a.target.test"), (2, "b.target.test")] {
@@ -550,7 +550,7 @@ async fn glueless_ns_failure_is_remembered_across_queries() {
     })
     .await;
 
-    let resolver = IterativeResolver::new(1).with_root_hints(vec![addr]);
+    let resolver = IterativeResolver::default().with_root_hints(vec![addr]);
     for (id, qname) in [(1, "a.target.test"), (2, "b.target.test")] {
         let query = DnsMessage::query(id, qname, RecordType::A).to_bytes();
         let result = resolver.forward(&query).await;
@@ -595,7 +595,7 @@ async fn glueless_ns_is_not_resolved_while_a_known_server_answers() {
     })
     .await;
 
-    let resolver = IterativeResolver::new(1)
+    let resolver = IterativeResolver::default()
         .with_root_hints(vec![addr])
         .with_ns_addrs([("ns.pinned.test", addr)]);
     let query = DnsMessage::query(1, "www.target.test", RecordType::A).to_bytes();
@@ -642,7 +642,7 @@ async fn glueless_ns_is_looked_up_for_both_address_families() {
     })
     .await;
 
-    let resolver = IterativeResolver::new(1)
+    let resolver = IterativeResolver::default()
         .with_root_hints(vec![addr])
         .with_upstream_timeout(Duration::from_millis(50));
     for (id, qname) in [(1, "a.target.test"), (2, "b.target.test")] {

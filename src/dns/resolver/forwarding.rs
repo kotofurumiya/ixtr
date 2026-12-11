@@ -60,26 +60,10 @@ pub struct ForwardingResolver<C: Clock = RealClock> {
 
 impl ForwardingResolver<RealClock> {
     /// Creates a resolver that will race all `upstreams` simultaneously.
-    ///
-    /// `pool_size_per_thread` is capped so that `per_thread × total_threads`
-    /// never exceeds `pool_size_max`.
-    pub fn new(
-        upstreams: Vec<SocketAddr>,
-        pool_size_per_thread: usize,
-        pool_size_max: usize,
-        total_threads: usize,
-    ) -> Self {
-        // Cap per-thread size to respect the hard limit.
-        let effective = if pool_size_max < usize::MAX {
-            pool_size_per_thread
-                .min(pool_size_max / total_threads.max(1))
-                .max(1)
-        } else {
-            pool_size_per_thread
-        };
+    pub fn new(upstreams: Vec<SocketAddr>) -> Self {
         Self {
             upstreams,
-            transport: DnsTransport::new(effective),
+            transport: DnsTransport::default(),
             inflight: Arc::new(InflightTracker::default()),
         }
     }
@@ -343,26 +327,8 @@ mod tests {
     fn new_stores_upstreams_in_order() {
         let a: SocketAddr = "8.8.8.8:53".parse().unwrap();
         let b: SocketAddr = "1.1.1.1:53".parse().unwrap();
-        let r = ForwardingResolver::new(vec![a, b], 8, usize::MAX, 4);
+        let r = ForwardingResolver::new(vec![a, b]);
         assert_eq!(r.upstreams, vec![a, b]);
-    }
-
-    #[test]
-    fn new_caps_pool_size_to_hard_limit() {
-        let r = ForwardingResolver::new(vec!["8.8.8.8:53".parse().unwrap()], 8, 16, 4);
-        assert_eq!(r.transport.pool_size_per_thread, 4);
-    }
-
-    #[test]
-    fn new_pool_size_not_capped_when_within_limit() {
-        let r = ForwardingResolver::new(vec!["8.8.8.8:53".parse().unwrap()], 8, usize::MAX, 4);
-        assert_eq!(r.transport.pool_size_per_thread, 8);
-    }
-
-    #[test]
-    fn new_pool_size_minimum_one() {
-        let r = ForwardingResolver::new(vec!["8.8.8.8:53".parse().unwrap()], 8, 1, 100);
-        assert_eq!(r.transport.pool_size_per_thread, 1);
     }
 
     #[test]

@@ -34,8 +34,6 @@ services:
       # Upstream resolver
       # IXTR_RESOLVER_MODE: "off"                      # off | forwarding | iterative
       # IXTR_RESOLVER_UPSTREAMS: "8.8.8.8,1.1.1.1:53"  # comma-separated, forwarding mode only
-      # IXTR_RESOLVER_SOCKET_POOL_PER_THREAD: "8"      # upstream sockets per thread
-      # IXTR_RESOLVER_SOCKET_POOL_MAX: "64"            # cap on total upstream sockets; unset = unlimited
       # IXTR_RESOLVER_ROOT_HINTS_PATH: ""              # zone file path or URL, required in iterative mode
       # IXTR_RESOLVER_UPSTREAM_TIMEOUT_MS: "5000"      # wait for each upstream reply
       # IXTR_RESOLVER_FAILURE_CACHE_SEC: "5"           # answer SERVFAIL without retrying after a failure; doubles per failure

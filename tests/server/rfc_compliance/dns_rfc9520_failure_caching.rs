@@ -67,7 +67,7 @@ async fn spawn_unusable_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
 /// clock.
 fn resolver_for(upstream: SocketAddr) -> (ForwardingResolver<FakeClock>, FakeClock) {
     let clock = FakeClock::new(0);
-    let resolver = ForwardingResolver::new(vec![upstream], 1, usize::MAX, 1)
+    let resolver = ForwardingResolver::new(vec![upstream])
         .with_failure_backoff(FAILURE_BACKOFF)
         .with_clock(Arc::new(clock.clone()));
     (resolver, clock)

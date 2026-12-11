@@ -31,7 +31,7 @@ async fn nodata_propagated() {
     );
 
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::new(DnsStoreMemory::new()), resolver).await;
 
     let query = DnsMessage::query(0x0001, "known.nodata.test", RecordType::AAAA).to_bytes();
@@ -65,7 +65,7 @@ async fn nodata_cached() {
     zone_registry.ensure_zone(&*auth_store, "nodata.test");
     let auth = helpers::spawn_with_zone_registry(Arc::clone(&auth_store), zone_registry).await;
     let resolver_store = Arc::new(DnsStoreMemory::new());
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::clone(&resolver_store), resolver).await;
 
     let query = DnsMessage::query(0x0001, "cached.nodata.test", RecordType::AAAA).to_bytes();

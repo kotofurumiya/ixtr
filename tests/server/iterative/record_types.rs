@@ -44,7 +44,7 @@ async fn mx_record_end_to_end() {
     );
 
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::new(DnsStoreMemory::new()), resolver).await;
 
     let query = DnsMessage::query(0x0001, "mx.iter.test", RecordType::MX).to_bytes();
@@ -72,7 +72,7 @@ async fn txt_record_end_to_end() {
     );
 
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::new(DnsStoreMemory::new()), resolver).await;
 
     let query = DnsMessage::query(0x0002, "txt.iter.test", RecordType::TXT).to_bytes();
@@ -104,7 +104,7 @@ async fn ns_record_end_to_end() {
     );
 
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::new(DnsStoreMemory::new()), resolver).await;
 
     let query = DnsMessage::query(0x0003, "ns.iter.test", RecordType::NS).to_bytes();

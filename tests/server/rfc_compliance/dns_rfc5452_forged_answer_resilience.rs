@@ -173,8 +173,8 @@ fn set_other_qclass(r: &mut [u8]) {
 /// Forwards an A query for `qname` to `upstream` alone and returns the reply
 /// the resolver settles on, with its TXID restored to the caller's.
 async fn forward_through(upstream: SocketAddr, qname: &str) -> Option<Vec<u8>> {
-    let resolver = ForwardingResolver::new(vec![upstream], 1, usize::MAX, 1)
-        .with_upstream_timeout(Duration::from_millis(300));
+    let resolver =
+        ForwardingResolver::new(vec![upstream]).with_upstream_timeout(Duration::from_millis(300));
     let query = DnsMessage::query(1, qname, RecordType::A).to_bytes();
     resolver.forward(&query).await.ok()
 }
