@@ -631,7 +631,7 @@ mod tests {
             .handle(&msg, LookupResult::Miss, Transport::Udp)
             .await;
 
-        registry.join().await;
+        registry.shutdown();
         let snapshot = handler.metrics.as_ref().unwrap().snapshot();
 
         let request_count = snapshot

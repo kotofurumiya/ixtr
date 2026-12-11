@@ -76,46 +76,36 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // the "http" component since every write to it is driven by the management API.
     let zone_registry = Arc::new(ZoneRegistry::new(Arc::clone(&http_logger)));
 
-    // MetricsRegistry::spawn spawns its background task via tokio::spawn, which
+    // MetricsRegistry::spawn spawns its publish timer via tokio::spawn, which
     // requires an active runtime; block_on briefly enters rt's context to do so
     // without making the whole function async.
     let metrics_registry = rt.block_on(async { MetricsRegistry::spawn() });
     let metrics_handle = metrics_registry.handle();
-    rt.block_on(async {
-        let registry_for_zone_count = Arc::clone(&zone_registry);
-        metrics_handle
-            .register_observable_gauge(&DNS_ZONE_COUNT, &[], move || {
-                registry_for_zone_count.zone_count() as f64
-            })
-            .await;
-        let registry_for_record_count = Arc::clone(&zone_registry);
-        metrics_handle
-            .register_observable_gauge(&DNS_RECORD_COUNT, &[], move || {
-                registry_for_record_count.record_count() as f64
-            })
-            .await;
-        let store_for_cache_entries = Arc::clone(&mem_store);
-        metrics_handle
-            .register_observable_gauge(&DNS_CACHE_ENTRIES, &[], move || {
-                store_for_cache_entries.len() as f64
-            })
-            .await;
-        let store_for_insert_rejected = Arc::clone(&mem_store);
-        metrics_handle
-            .register_observable_counter(&DNS_CACHE_INSERT_REJECTED, &[], move || {
-                store_for_insert_rejected.insert_rejected()
-            })
-            .await;
-        // Seeds every counter/histogram series at zero so /metrics lists
-        // the full set of known metrics from process startup, not only
-        // once each one's first observation arrives.
-        dns_metrics::register_all(&metrics_handle).await;
-        crate::apiserver::http_metrics::register_all(&metrics_handle).await;
-        // Publishes immediately so the above registration is visible to the
-        // very first request to /metrics, rather than depending on the
-        // periodic publish timer's next tick.
-        metrics_handle.publish_now().await;
+    let registry_for_zone_count = Arc::clone(&zone_registry);
+    metrics_handle.register_observable_gauge(&DNS_ZONE_COUNT, &[], move || {
+        registry_for_zone_count.zone_count() as f64
     });
+    let registry_for_record_count = Arc::clone(&zone_registry);
+    metrics_handle.register_observable_gauge(&DNS_RECORD_COUNT, &[], move || {
+        registry_for_record_count.record_count() as f64
+    });
+    let store_for_cache_entries = Arc::clone(&mem_store);
+    metrics_handle.register_observable_gauge(&DNS_CACHE_ENTRIES, &[], move || {
+        store_for_cache_entries.len() as f64
+    });
+    let store_for_insert_rejected = Arc::clone(&mem_store);
+    metrics_handle.register_observable_counter(&DNS_CACHE_INSERT_REJECTED, &[], move || {
+        store_for_insert_rejected.insert_rejected()
+    });
+    // Seeds every counter/histogram series at zero so /metrics lists
+    // the full set of known metrics from process startup, not only
+    // once each one's first observation arrives.
+    dns_metrics::register_all(&metrics_handle);
+    crate::apiserver::http_metrics::register_all(&metrics_handle);
+    // Publishes immediately so the above registration is visible to the
+    // very first request to /metrics, rather than depending on the
+    // periodic publish timer's next tick.
+    metrics_handle.publish_now();
 
     // Load root hints and build the iterative resolver if needed. The hint
     // store is kept apart so it can be primed once the shutdown signal exists.
@@ -181,7 +171,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut rx_metrics = shutdown_rx.clone();
     let metrics = rt.spawn(async move {
         rx_metrics.changed().await.ok();
-        metrics_registry.join().await;
+        metrics_registry.shutdown();
     });
 
     // Spawn background cleanup inside the DNS runtime.

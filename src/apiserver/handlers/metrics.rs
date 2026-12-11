@@ -113,7 +113,7 @@ mod tests {
         let registry = MetricsRegistry::spawn();
         let handle = registry.handle();
         handle.increment_counter(&TEST_COUNTER, &[], 3);
-        registry.join().await;
+        registry.shutdown();
 
         let response = json(AuthToken, State(test_state(Some(handle)))).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -132,7 +132,7 @@ mod tests {
         let registry = MetricsRegistry::spawn();
         let handle = registry.handle();
         handle.increment_counter(&TEST_COUNTER, &[], 3);
-        registry.join().await;
+        registry.shutdown();
 
         let response = prometheus(AuthToken, State(test_state(Some(handle)))).await;
         assert_eq!(response.status(), StatusCode::OK);

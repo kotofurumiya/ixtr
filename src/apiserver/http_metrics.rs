@@ -42,13 +42,9 @@ pub static HTTP_SERVER_REQUEST_DURATION: HistogramDescriptor = HistogramDescript
 /// zero so they appear in `/metrics` from startup rather than only once the
 /// first request is handled; see `dns_metrics::register_all` for the same
 /// reasoning applied to the DNS-side metrics.
-pub(crate) async fn register_all(handle: &MetricsHandle) {
-    handle
-        .pre_register_counter(&HTTP_SERVER_REQUEST_COUNT, &[])
-        .await;
-    handle
-        .pre_register_histogram(&HTTP_SERVER_REQUEST_DURATION, &[])
-        .await;
+pub(crate) fn register_all(handle: &MetricsHandle) {
+    handle.pre_register_counter(&HTTP_SERVER_REQUEST_COUNT, &[]);
+    handle.pre_register_histogram(&HTTP_SERVER_REQUEST_DURATION, &[]);
 }
 
 /// Records `http.server.request.count`/`http.server.request.duration` and
@@ -165,7 +161,7 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
 
-        registry.join().await;
+        registry.shutdown();
         let snapshot = handle.snapshot();
 
         let count = snapshot

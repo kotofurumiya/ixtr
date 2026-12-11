@@ -1,11 +1,17 @@
-//! A counter/gauge/histogram collector fed by cloned `MetricsHandle`s and
-//! read through a lock-free snapshot, so recording a metric never contends
-//! with a concurrent HTTP scrape.
+//! A counter/gauge/histogram store recorded through cloned `MetricsHandle`s
+//! and read through a lock-free snapshot, so recording a metric never
+//! contends with a concurrent HTTP scrape.
 //!
-//! A single background task (via `MessageSink`) owns the live state. The
-//! channel drops observations under backpressure rather than blocking
-//! callers, and the task republishes into a `DoubleBuffer` on a fixed
-//! interval rather than per observation, since scrapers only need a
+//! Recording is a relaxed atomic add on hot paths that see every query.
+//! Each push-type series keeps one cache-line-sized cell per stripe, and
+//! each thread writes to its own stripe, so cores recording the same
+//! series do not bounce one cache line between them. A thread finds a
+//! series through its own cache keyed by the addresses of the static
+//! descriptor and attribute list, and takes the registry lock only the
+//! first time it records to that series.
+//!
+//! A background timer sums the stripes into a `DoubleBuffer` snapshot on a
+//! fixed interval rather than per observation, since scrapers only need a
 //! recent-enough snapshot.
 //!
 //! The data model mirrors OpenTelemetry (key-value attributes, descriptors
@@ -15,27 +21,37 @@
 //! value (client IP, qname) cannot be passed as an attribute without an
 //! explicit `Box::leak`.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::container::{DoubleBuffer, Replace};
-use super::message_sink::{Capacity, MessageHandler, MessageSender, MessageSink, OverflowPolicy};
 
 /// How often the background task republishes its live state into the
 /// snapshot `HttpApi`/other readers observe.
 const PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How many observations queue up before new ones are dropped. Sized well
-/// above what one publish interval should ever see under normal load; a
-/// full queue means the collector is falling behind, and dropping is
-/// preferable to letting every metric call site start blocking.
-const QUEUE_SIZE: usize = 4096;
+/// Number of cells each push-type counter and histogram is split into.
+/// Threads are spread over the stripes round-robin, so up to this many
+/// threads record to the same series without sharing a cache line.
+const STRIPES: usize = 16;
+
+/// Slots in one histogram stripe: the finite buckets, the `+Inf` bucket,
+/// and the running sum, all in one 128-byte cache line.
+const HISTOGRAM_ROW: usize = 16;
+
+/// Index of the running sum (as `f64` bits) in a histogram stripe.
+const HISTOGRAM_SUM_SLOT: usize = HISTOGRAM_ROW - 1;
+
+/// Most finite bounds a [`HistogramDescriptor`] may declare, so its bucket
+/// counts and sum fit in one stripe.
+pub const MAX_HISTOGRAM_BUCKETS: usize = HISTOGRAM_ROW - 2;
 
 /// A key-value attribute list attached to one observation.
 ///
@@ -69,9 +85,9 @@ pub struct HistogramDescriptor {
     pub name: &'static str,
     pub unit: &'static str,
     pub description: &'static str,
-    /// Finite bucket upper bounds, ascending. Must not include
-    /// `f64::INFINITY`; the catch-all bucket above the last bound is
-    /// implicit.
+    /// Finite bucket upper bounds, ascending, at most
+    /// [`MAX_HISTOGRAM_BUCKETS`] of them. Must not include `f64::INFINITY`;
+    /// the catch-all bucket above the last bound is implicit.
     pub buckets: &'static [f64],
 }
 
@@ -90,127 +106,148 @@ static RESOURCE: Resource = Resource {
     ],
 };
 
-/// Counts observations dropped because `MetricsCollector`'s bounded queue
-/// was full. Folded into every snapshot as `ixtr.metrics.dropped` so the
-/// pipeline's own data loss is visible rather than silent undercounting.
-static IXTR_METRICS_DROPPED: MetricDescriptor = MetricDescriptor {
-    name: "ixtr.metrics.dropped",
-    unit: "1",
-    description: "Observations dropped because the metrics collector's queue was full.",
-};
-
 /// A callback invoked at each publish tick to read the current value of an
 /// observable (pull-type) gauge. See [`MetricsHandle::register_observable_gauge`].
-type ObservableGaugeCallback = Arc<dyn Fn() -> f64 + Send + Sync>;
+type ObservableGaugeCallback = Box<dyn Fn() -> f64 + Send + Sync>;
 
 /// A callback invoked at each publish tick to read the current cumulative
 /// value of an observable (pull-type) counter. See
 /// [`MetricsHandle::register_observable_counter`].
-type ObservableCounterCallback = Arc<dyn Fn() -> u64 + Send + Sync>;
+type ObservableCounterCallback = Box<dyn Fn() -> u64 + Send + Sync>;
 
-/// A single observation sent into a `MetricsCollector`.
-enum MetricEvent {
-    Counter {
-        descriptor: &'static MetricDescriptor,
-        attributes: MetricAttributes,
-        delta: u64,
-    },
-    Gauge {
-        descriptor: &'static MetricDescriptor,
-        attributes: MetricAttributes,
-        value: f64,
-    },
-    Histogram {
-        descriptor: &'static HistogramDescriptor,
-        attributes: MetricAttributes,
-        value: f64,
-    },
-    /// Registers a callback the collector invokes at every `Publish` tick
-    /// to read an observable gauge's current value. No unregister: every
-    /// current use case lives for the process's whole lifetime.
-    RegisterObservableGauge {
-        descriptor: &'static MetricDescriptor,
-        attributes: MetricAttributes,
-        callback: ObservableGaugeCallback,
-    },
-    /// Registers a callback the collector invokes at every `Publish` tick
-    /// to read an observable counter's current cumulative value. Unlike
-    /// [`MetricEvent::Counter`], the callback returns the absolute total
-    /// rather than a delta, for series whose true count lives in another
-    /// component's own atomic and is never pushed per-event. No unregister,
-    /// for the same reason as [`MetricEvent::RegisterObservableGauge`].
-    RegisterObservableCounter {
-        descriptor: &'static MetricDescriptor,
-        attributes: MetricAttributes,
-        callback: ObservableCounterCallback,
-    },
-    /// Seeds a counter series at zero so it appears in every snapshot from
-    /// startup rather than only once first observed. A no-op if the series
-    /// already has a value.
-    PreRegisterCounter {
-        descriptor: &'static MetricDescriptor,
-        attributes: MetricAttributes,
-    },
-    /// Seeds a histogram series with an empty state; see
-    /// [`MetricEvent::PreRegisterCounter`].
-    PreRegisterHistogram {
-        descriptor: &'static HistogramDescriptor,
-        attributes: MetricAttributes,
-    },
-    /// Sent only by the internal publish timer, never by callers.
-    Publish,
+/// Keeps a stripe on its own cache line. 128 bytes covers the adjacent-line
+/// prefetch on x86 and the line size on Apple silicon.
+#[repr(align(128))]
+struct CacheLine<T>(T);
+
+static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// The stripe this thread records to, assigned on its first recording.
+    static STRIPE: usize = NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) % STRIPES;
 }
 
-/// Live accumulator for one histogram series (a name + attribute
-/// combination). `bucket_counts` has one more entry than `buckets`: the
-/// last entry is the implicit `+Inf` catch-all.
-struct HistogramState {
-    buckets: &'static [f64],
-    bucket_counts: Vec<u64>,
-    sum: f64,
-    count: u64,
+fn current_stripe() -> usize {
+    STRIPE.with(|stripe| *stripe)
+}
+
+/// Live state of one push-type counter series.
+struct CounterSeries {
     unit: &'static str,
+    cells: Box<[CacheLine<AtomicU64>]>,
 }
 
-impl HistogramState {
-    fn new(descriptor: &'static HistogramDescriptor) -> Self {
+impl CounterSeries {
+    fn new(unit: &'static str) -> Self {
         Self {
-            buckets: descriptor.buckets,
-            bucket_counts: vec![0; descriptor.buckets.len() + 1],
-            sum: 0.0,
-            count: 0,
-            unit: descriptor.unit,
+            unit,
+            cells: (0..STRIPES).map(|_| CacheLine(AtomicU64::new(0))).collect(),
         }
     }
 
-    fn observe(&mut self, value: f64) {
-        self.sum += value;
-        self.count += 1;
+    fn add(&self, delta: u64) {
+        self.cells[current_stripe()]
+            .0
+            .fetch_add(delta, Ordering::Relaxed);
+    }
+
+    fn value(&self) -> u64 {
+        self.cells
+            .iter()
+            .map(|cell| cell.0.load(Ordering::Relaxed))
+            .sum()
+    }
+}
+
+/// Live state of one push-type gauge series. A gauge is a last-write-wins
+/// value, so it has no stripes to sum.
+struct GaugeSeries {
+    unit: &'static str,
+    bits: AtomicU64,
+}
+
+/// Live state of one histogram series (a name + attribute combination).
+///
+/// Each stripe holds one count per finite bucket, then the implicit `+Inf`
+/// catch-all, and the running sum in its last slot. The series total is the
+/// sum of the bucket counts rather than a separate counter, so a snapshot
+/// taken mid-observation can never report more observations in the buckets
+/// than in the total.
+struct HistogramSeries {
+    buckets: &'static [f64],
+    unit: &'static str,
+    rows: Box<[CacheLine<[AtomicU64; HISTOGRAM_ROW]>]>,
+}
+
+impl HistogramSeries {
+    /// Panics when `descriptor` declares more than
+    /// [`MAX_HISTOGRAM_BUCKETS`] bounds.
+    fn new(descriptor: &'static HistogramDescriptor) -> Self {
+        assert!(
+            descriptor.buckets.len() <= MAX_HISTOGRAM_BUCKETS,
+            "histogram {} declares {} buckets, more than the {MAX_HISTOGRAM_BUCKETS} a stripe holds",
+            descriptor.name,
+            descriptor.buckets.len(),
+        );
+        Self {
+            buckets: descriptor.buckets,
+            unit: descriptor.unit,
+            rows: (0..STRIPES)
+                .map(|_| CacheLine(std::array::from_fn(|_| AtomicU64::new(0))))
+                .collect(),
+        }
+    }
+
+    fn observe(&self, value: f64) {
+        let row = &self.rows[current_stripe()].0;
         // No match means value exceeds every finite bound; it belongs in
-        // the implicit +Inf catch-all, the last entry of bucket_counts.
+        // the implicit +Inf catch-all right after the finite buckets.
         let bucket = self
             .buckets
             .iter()
             .position(|&bound| value <= bound)
             .unwrap_or(self.buckets.len());
-        self.bucket_counts[bucket] += 1;
+        row[bucket].fetch_add(1, Ordering::Relaxed);
+        // Only threads sharing this stripe compete here, so the retry loop
+        // almost never runs twice.
+        let _ = row[HISTOGRAM_SUM_SLOT].try_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+            Some((f64::from_bits(bits) + value).to_bits())
+        });
     }
 
-    /// Converts per-bucket counts into cumulative ("observations <= bound")
-    /// counts, matching Prometheus histogram semantics. Only finite bounds
-    /// are included: the omitted `+Inf` bucket's cumulative count is always
-    /// equal to `self.count`, so callers needing it can read that field
-    /// instead of carrying a redundant, non-finite entry through this list.
-    fn snapshot(&self) -> Vec<(f64, u64)> {
+    /// Sums the stripes into one published point.
+    ///
+    /// `buckets` holds cumulative ("observations <= bound") counts for the
+    /// finite bounds only, matching Prometheus histogram semantics: the
+    /// `+Inf` bucket's cumulative count is always the total, which the point
+    /// carries as `count`.
+    fn point(&self, name: &'static str, attributes: MetricAttributes) -> HistogramPoint {
+        let mut counts = vec![0u64; self.buckets.len() + 1];
+        let mut sum = 0.0;
+        for row in &self.rows {
+            for (total, slot) in counts.iter_mut().zip(&row.0) {
+                *total += slot.load(Ordering::Relaxed);
+            }
+            sum += f64::from_bits(row.0[HISTOGRAM_SUM_SLOT].load(Ordering::Relaxed));
+        }
         let mut cumulative = 0u64;
-        self.buckets
+        let buckets = self
+            .buckets
             .iter()
-            .zip(&self.bucket_counts)
+            .zip(&counts)
             .map(|(&bound, &count)| {
                 cumulative += count;
                 (bound, cumulative)
             })
-            .collect()
+            .collect();
+        HistogramPoint {
+            name,
+            unit: self.unit,
+            attributes,
+            buckets,
+            sum,
+            count: counts.iter().sum(),
+        }
     }
 }
 
@@ -246,7 +283,7 @@ pub struct HistogramPoint {
     pub count: u64,
 }
 
-/// A point-in-time copy of every metric a `MetricsCollector` has recorded,
+/// A point-in-time copy of every metric a `MetricsRegistry` has recorded,
 /// as of its last publish. Each `Vec` is always sorted by `(name,
 /// attributes)`, so exposition output (and tests asserting on it) does
 /// not depend on `HashMap`'s unspecified iteration order.
@@ -395,12 +432,15 @@ impl MetricsSnapshot {
     }
 }
 
-/// Applies `MetricEvent`s to live counters/gauges/histograms, republishing
-/// a snapshot on every `Publish` event rather than on every observation.
-struct MetricsCollector {
-    counters: HashMap<(&'static str, MetricAttributes), (u64, &'static str)>,
-    gauges: HashMap<(&'static str, MetricAttributes), (f64, &'static str)>,
-    histograms: HashMap<(&'static str, MetricAttributes), HistogramState>,
+/// Every series a registry has seen, keyed by name and attribute contents.
+///
+/// Only touched when a thread records to a series for the first time, at
+/// registration, and at each publish, never per observation.
+#[derive(Default)]
+struct SeriesTable {
+    counters: HashMap<(&'static str, MetricAttributes), Arc<CounterSeries>>,
+    gauges: HashMap<(&'static str, MetricAttributes), Arc<GaugeSeries>>,
+    histograms: HashMap<(&'static str, MetricAttributes), Arc<HistogramSeries>>,
     observable_gauges: Vec<(
         &'static MetricDescriptor,
         MetricAttributes,
@@ -411,193 +451,247 @@ struct MetricsCollector {
         MetricAttributes,
         ObservableCounterCallback,
     )>,
-    snapshot: Arc<DoubleBuffer<MetricsSnapshot>>,
-    dropped: Arc<AtomicU64>,
 }
 
-impl MessageHandler for MetricsCollector {
-    type Message = MetricEvent;
-
-    const CAPACITY: Capacity = Capacity::Bounded {
-        size: QUEUE_SIZE,
-        on_full: OverflowPolicy::Discard,
-    };
-
-    fn handle(&mut self, event: MetricEvent) {
-        match event {
-            MetricEvent::Counter {
-                descriptor,
-                attributes,
-                delta,
-            } => {
-                let entry = self
-                    .counters
-                    .entry((descriptor.name, attributes))
-                    .or_insert((0, descriptor.unit));
-                entry.0 += delta;
-            }
-            MetricEvent::Gauge {
-                descriptor,
-                attributes,
-                value,
-            } => {
-                self.gauges
-                    .insert((descriptor.name, attributes), (value, descriptor.unit));
-            }
-            MetricEvent::Histogram {
-                descriptor,
-                attributes,
-                value,
-            } => {
-                self.histograms
-                    .entry((descriptor.name, attributes))
-                    .or_insert_with(|| HistogramState::new(descriptor))
-                    .observe(value);
-            }
-            MetricEvent::RegisterObservableGauge {
-                descriptor,
-                attributes,
-                callback,
-            } => {
-                self.observable_gauges
-                    .push((descriptor, attributes, callback));
-            }
-            MetricEvent::RegisterObservableCounter {
-                descriptor,
-                attributes,
-                callback,
-            } => {
-                self.observable_counters
-                    .push((descriptor, attributes, callback));
-            }
-            MetricEvent::PreRegisterCounter {
-                descriptor,
-                attributes,
-            } => {
-                self.counters
-                    .entry((descriptor.name, attributes))
-                    .or_insert((0, descriptor.unit));
-            }
-            MetricEvent::PreRegisterHistogram {
-                descriptor,
-                attributes,
-            } => {
-                self.histograms
-                    .entry((descriptor.name, attributes))
-                    .or_insert_with(|| HistogramState::new(descriptor));
-            }
-            MetricEvent::Publish => self.publish(),
-        }
+impl SeriesTable {
+    fn counter(
+        &mut self,
+        descriptor: &'static MetricDescriptor,
+        attributes: MetricAttributes,
+    ) -> &Arc<CounterSeries> {
+        self.counters
+            .entry((descriptor.name, attributes))
+            .or_insert_with(|| Arc::new(CounterSeries::new(descriptor.unit)))
     }
-}
 
-impl MetricsCollector {
-    fn publish(&mut self) {
-        // Pull-type gauges only have a value at the moment they are read,
-        // so refresh them into the shared map right before snapshotting.
-        for (descriptor, attributes, callback) in &self.observable_gauges {
-            self.gauges.insert(
-                (descriptor.name, *attributes),
-                (callback(), descriptor.unit),
-            );
-        }
+    fn gauge(
+        &mut self,
+        descriptor: &'static MetricDescriptor,
+        attributes: MetricAttributes,
+    ) -> &Arc<GaugeSeries> {
+        self.gauges
+            .entry((descriptor.name, attributes))
+            .or_insert_with(|| {
+                Arc::new(GaugeSeries {
+                    unit: descriptor.unit,
+                    bits: AtomicU64::new(0.0f64.to_bits()),
+                })
+            })
+    }
 
-        // Pull-type counters report their own absolute cumulative total, so
-        // each tick overwrites rather than accumulates a delta (unlike
-        // `MetricEvent::Counter`, whose `entry().or_insert() += delta` adds
-        // to whatever was there before).
-        for (descriptor, attributes, callback) in &self.observable_counters {
-            self.counters.insert(
-                (descriptor.name, *attributes),
-                (callback(), descriptor.unit),
-            );
-        }
+    fn histogram(
+        &mut self,
+        descriptor: &'static HistogramDescriptor,
+        attributes: MetricAttributes,
+    ) -> &Arc<HistogramSeries> {
+        self.histograms
+            .entry((descriptor.name, attributes))
+            .or_insert_with(|| Arc::new(HistogramSeries::new(descriptor)))
+    }
 
+    /// Reads every series into a snapshot, each list sorted by
+    /// `(name, attributes)`.
+    fn snapshot(&self) -> MetricsSnapshot {
         let mut counters: Vec<CounterPoint> = self
             .counters
             .iter()
-            .map(|(&(name, attributes), &(value, unit))| CounterPoint {
+            .map(|(&(name, attributes), series)| CounterPoint {
                 name,
-                unit,
+                unit: series.unit,
                 attributes,
-                value,
+                value: series.value(),
             })
+            .chain(
+                self.observable_counters
+                    .iter()
+                    .map(|(descriptor, attributes, callback)| CounterPoint {
+                        name: descriptor.name,
+                        unit: descriptor.unit,
+                        attributes,
+                        value: callback(),
+                    }),
+            )
             .collect();
-        counters.push(CounterPoint {
-            name: IXTR_METRICS_DROPPED.name,
-            unit: IXTR_METRICS_DROPPED.unit,
-            attributes: &[],
-            value: self.dropped.load(Ordering::Relaxed),
-        });
         counters.sort_unstable_by_key(|p| (p.name, p.attributes));
 
         let mut gauges: Vec<GaugePoint> = self
             .gauges
             .iter()
-            .map(|(&(name, attributes), &(value, unit))| GaugePoint {
+            .map(|(&(name, attributes), series)| GaugePoint {
                 name,
-                unit,
+                unit: series.unit,
                 attributes,
-                value,
+                value: f64::from_bits(series.bits.load(Ordering::Relaxed)),
             })
+            .chain(
+                self.observable_gauges
+                    .iter()
+                    .map(|(descriptor, attributes, callback)| GaugePoint {
+                        name: descriptor.name,
+                        unit: descriptor.unit,
+                        attributes,
+                        value: callback(),
+                    }),
+            )
             .collect();
         gauges.sort_unstable_by_key(|p| (p.name, p.attributes));
 
         let mut histograms: Vec<HistogramPoint> = self
             .histograms
             .iter()
-            .map(|(&(name, attributes), state)| HistogramPoint {
-                name,
-                unit: state.unit,
-                attributes,
-                buckets: state.snapshot(),
-                sum: state.sum,
-                count: state.count,
-            })
+            .map(|(&(name, attributes), series)| series.point(name, attributes))
             .collect();
         histograms.sort_unstable_by_key(|p| (p.name, p.attributes));
 
-        let snapshot = MetricsSnapshot {
+        MetricsSnapshot {
             resource: RESOURCE,
             counters,
             gauges,
             histograms,
-        };
+        }
+    }
+}
+
+/// The state one `MetricsRegistry` shares with all of its handles.
+struct Shared {
+    /// Distinguishes this registry's entries in the per-thread series cache
+    /// from those of registries created earlier on the same thread.
+    id: u64,
+    table: Mutex<SeriesTable>,
+    snapshot: DoubleBuffer<MetricsSnapshot>,
+}
+
+impl Shared {
+    fn table(&self) -> std::sync::MutexGuard<'_, SeriesTable> {
+        // Every table update is a single insert, so a panic elsewhere while
+        // the lock was held cannot leave the table half-updated.
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn publish(&self) {
+        let snapshot = self.table().snapshot();
         self.snapshot.write(Replace(snapshot));
     }
 }
 
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SeriesKind {
+    Counter,
+    Gauge,
+    Histogram,
+}
+
+/// Identifies a series by the addresses of its static descriptor and
+/// attribute list. Two call sites that spell the same attributes in
+/// different statics get two keys, and both resolve to the one series the
+/// registry's table holds for those contents.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SeriesKey {
+    registry: u64,
+    kind: SeriesKind,
+    descriptor: usize,
+    attributes: usize,
+    attributes_len: usize,
+}
+
+enum SeriesRef {
+    Counter(Arc<CounterSeries>),
+    Gauge(Arc<GaugeSeries>),
+    Histogram(Arc<HistogramSeries>),
+}
+
+/// Hashes the per-thread cache keys, which are already distinct machine
+/// words. SipHash on these would cost more than the atomic add it guards.
+#[derive(Default)]
+struct WordHasher(u64);
+
+impl Hasher for WordHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u64(&mut self, word: u64) {
+        // The multiply-rotate mix of rustc's FxHasher.
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_usize(&mut self, word: usize) {
+        self.write_u64(word as u64);
+    }
+}
+
+thread_local! {
+    /// Series this thread has recorded to, so a recording skips the
+    /// registry lock after the first one per series.
+    static SERIES_CACHE: RefCell<HashMap<SeriesKey, SeriesRef, BuildHasherDefault<WordHasher>>> =
+        RefCell::default();
+}
+
 /// A cheap, cloneable handle for recording metrics and reading the latest
-/// published snapshot. Every call site is expected to hold its own clone.
+/// published snapshot.
 ///
-/// Recording methods are synchronous: the underlying channel is bounded
-/// with `OverflowPolicy::Discard`, so a full queue drops the observation
-/// instead of making the caller wait.
+/// Recording methods are synchronous and wait on nothing: after a thread's
+/// first observation of a series, each one is a relaxed atomic update.
 #[derive(Clone)]
 pub struct MetricsHandle {
-    sender: mpsc::Sender<MetricEvent>,
-    snapshot: Arc<DoubleBuffer<MetricsSnapshot>>,
-    dropped: Arc<AtomicU64>,
+    shared: Arc<Shared>,
 }
 
 impl MetricsHandle {
+    /// Runs `record` on the series behind `key`, creating the series with
+    /// `register` when this thread has not recorded to it before.
+    fn with_series(
+        &self,
+        key: SeriesKey,
+        register: impl FnOnce(&mut SeriesTable) -> SeriesRef,
+        record: impl FnOnce(&SeriesRef),
+    ) {
+        SERIES_CACHE.with_borrow_mut(|cache| {
+            let series = cache
+                .entry(key)
+                .or_insert_with(|| register(&mut self.shared.table()));
+            record(series);
+        });
+    }
+
+    fn key<D>(
+        &self,
+        kind: SeriesKind,
+        descriptor: &'static D,
+        attributes: MetricAttributes,
+    ) -> SeriesKey {
+        SeriesKey {
+            registry: self.shared.id,
+            kind,
+            descriptor: std::ptr::from_ref(descriptor).addr(),
+            attributes: attributes.as_ptr().addr(),
+            attributes_len: attributes.len(),
+        }
+    }
+
     pub fn increment_counter(
         &self,
         descriptor: &'static MetricDescriptor,
         attributes: MetricAttributes,
         delta: u64,
     ) {
-        if self
-            .sender
-            .try_send(MetricEvent::Counter {
-                descriptor,
-                attributes,
-                delta,
-            })
-            .is_err()
-        {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-        }
+        self.with_series(
+            self.key(SeriesKind::Counter, descriptor, attributes),
+            |table| SeriesRef::Counter(Arc::clone(table.counter(descriptor, attributes))),
+            |series| {
+                if let SeriesRef::Counter(counter) = series {
+                    counter.add(delta);
+                }
+            },
+        );
     }
 
     pub fn set_gauge(
@@ -606,17 +700,15 @@ impl MetricsHandle {
         attributes: MetricAttributes,
         value: f64,
     ) {
-        if self
-            .sender
-            .try_send(MetricEvent::Gauge {
-                descriptor,
-                attributes,
-                value,
-            })
-            .is_err()
-        {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-        }
+        self.with_series(
+            self.key(SeriesKind::Gauge, descriptor, attributes),
+            |table| SeriesRef::Gauge(Arc::clone(table.gauge(descriptor, attributes))),
+            |series| {
+                if let SeriesRef::Gauge(gauge) = series {
+                    gauge.bits.store(value.to_bits(), Ordering::Relaxed);
+                }
+            },
+        );
     }
 
     pub fn observe_histogram(
@@ -625,39 +717,32 @@ impl MetricsHandle {
         attributes: MetricAttributes,
         value: f64,
     ) {
-        if self
-            .sender
-            .try_send(MetricEvent::Histogram {
-                descriptor,
-                attributes,
-                value,
-            })
-            .is_err()
-        {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-        }
+        self.with_series(
+            self.key(SeriesKind::Histogram, descriptor, attributes),
+            |table| SeriesRef::Histogram(Arc::clone(table.histogram(descriptor, attributes))),
+            |series| {
+                if let SeriesRef::Histogram(histogram) = series {
+                    histogram.observe(value);
+                }
+            },
+        );
     }
 
     /// Registers `callback` to be invoked at every publish tick to read an
     /// observable (pull-type) gauge's current value.
     ///
-    /// Uses a blocking send, unlike the push-type recording methods: this
-    /// is a one-time startup call, and dropping it would leave the gauge
-    /// permanently missing rather than merely late.
-    pub async fn register_observable_gauge(
+    /// The name and attributes must not also be recorded with
+    /// [`Self::set_gauge`], or the snapshot lists the series twice.
+    pub fn register_observable_gauge(
         &self,
         descriptor: &'static MetricDescriptor,
         attributes: MetricAttributes,
         callback: impl Fn() -> f64 + Send + Sync + 'static,
     ) {
-        let _ = self
-            .sender
-            .send(MetricEvent::RegisterObservableGauge {
-                descriptor,
-                attributes,
-                callback: Arc::new(callback),
-            })
-            .await;
+        self.shared
+            .table()
+            .observable_gauges
+            .push((descriptor, attributes, Box::new(callback)));
     }
 
     /// Registers `callback` to be invoked at every publish tick to read an
@@ -667,132 +752,88 @@ impl MetricsHandle {
     /// is already tracked as an atomic inside another component (e.g. a
     /// cache's own rejected-insert counter) and threading a `MetricsHandle`
     /// into that component just to push each increment would be more
-    /// plumbing than the metric is worth.
-    ///
-    /// Uses a blocking send for the same reason as
-    /// [`Self::register_observable_gauge`].
-    pub async fn register_observable_counter(
+    /// plumbing than the metric is worth. The name and attributes must not
+    /// also be recorded with [`Self::increment_counter`], or the snapshot
+    /// lists the series twice.
+    pub fn register_observable_counter(
         &self,
         descriptor: &'static MetricDescriptor,
         attributes: MetricAttributes,
         callback: impl Fn() -> u64 + Send + Sync + 'static,
     ) {
-        let _ = self
-            .sender
-            .send(MetricEvent::RegisterObservableCounter {
-                descriptor,
-                attributes,
-                callback: Arc::new(callback),
-            })
-            .await;
+        self.shared
+            .table()
+            .observable_counters
+            .push((descriptor, attributes, Box::new(callback)));
     }
 
     /// Seeds a counter series at zero so it is present in every snapshot
     /// from startup, rather than only once its attribute combination is
     /// first observed. Safe to call before or after real traffic: a no-op
     /// if the series already has a value.
-    ///
-    /// Uses a blocking send for the same reason as
-    /// [`Self::register_observable_gauge`].
-    pub async fn pre_register_counter(
+    pub fn pre_register_counter(
         &self,
         descriptor: &'static MetricDescriptor,
         attributes: MetricAttributes,
     ) {
-        let _ = self
-            .sender
-            .send(MetricEvent::PreRegisterCounter {
-                descriptor,
-                attributes,
-            })
-            .await;
+        self.shared.table().counter(descriptor, attributes);
     }
 
     /// Seeds a histogram series with an empty state; see
     /// [`Self::pre_register_counter`].
-    pub async fn pre_register_histogram(
+    pub fn pre_register_histogram(
         &self,
         descriptor: &'static HistogramDescriptor,
         attributes: MetricAttributes,
     ) {
-        let _ = self
-            .sender
-            .send(MetricEvent::PreRegisterHistogram {
-                descriptor,
-                attributes,
-            })
-            .await;
+        self.shared.table().histogram(descriptor, attributes);
     }
 
     /// Publishes a snapshot immediately rather than waiting for the next
     /// timer tick. Call after startup registration so the first readable
     /// snapshot reflects it deterministically, instead of racing the
     /// periodic timer.
-    pub async fn publish_now(&self) {
-        let _ = self.sender.send(MetricEvent::Publish).await;
+    pub fn publish_now(&self) {
+        self.shared.publish();
     }
 
     /// Returns the most recently published snapshot. May lag up to one
     /// publish interval behind the latest recorded observations.
     pub fn snapshot(&self) -> MetricsSnapshot {
-        self.snapshot.read().clone()
+        self.shared.snapshot.read().clone()
     }
 }
 
-/// Owns the `MetricsCollector` background task and the timer that
-/// periodically tells it to publish. Must be constructed from within a
-/// tokio runtime context.
+/// Owns the series store and the timer that periodically republishes its
+/// snapshot. Must be constructed from within a tokio runtime context.
 pub struct MetricsRegistry {
     handle: MetricsHandle,
     publish_timer: JoinHandle<()>,
-    sink: MessageSink<MetricsCollector>,
 }
 
 impl MetricsRegistry {
     pub fn spawn() -> Self {
-        let snapshot = Arc::new(DoubleBuffer::new(MetricsSnapshot::default()));
-        let dropped = Arc::new(AtomicU64::new(0));
-        let collector = MetricsCollector {
-            counters: HashMap::new(),
-            gauges: HashMap::new(),
-            histograms: HashMap::new(),
-            observable_gauges: Vec::new(),
-            observable_counters: Vec::new(),
-            snapshot: Arc::clone(&snapshot),
-            dropped: Arc::clone(&dropped),
-        };
-        let sink = MessageSink::spawn(collector, |failure| {
-            eprintln!("MetricsCollector: handler panicked: {}", failure.message);
+        let shared = Arc::new(Shared {
+            id: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
+            table: Mutex::default(),
+            snapshot: DoubleBuffer::new(MetricsSnapshot::default()),
         });
-        // MetricsCollector::CAPACITY is always Bounded, so the sink always
-        // hands back this variant.
-        let MessageSender::Bounded { sender, .. } = sink.sender() else {
-            unreachable!("MetricsCollector::CAPACITY is always Capacity::Bounded")
-        };
-        let handle = MetricsHandle {
-            sender,
-            snapshot,
-            dropped,
-        };
 
-        let publish_sender = handle.sender.clone();
+        let timer_shared = Arc::clone(&shared);
         let publish_timer = tokio::spawn(async move {
             let mut interval = tokio::time::interval(PUBLISH_INTERVAL);
-            // interval fires its first tick immediately; any snapshot that
-            // predates startup registration is simply overwritten by the
-            // next tick or by `publish_now`, so there is no reason to delay.
+            // The first tick fires immediately and skips the empty startup
+            // state, which `publish_now` or the next tick replaces anyway.
+            interval.tick().await;
             loop {
                 interval.tick().await;
-                // A full queue means the collector is overloaded already;
-                // skip this tick rather than displace a caller's observation.
-                let _ = publish_sender.try_send(MetricEvent::Publish);
+                timer_shared.publish();
             }
         });
 
         Self {
-            handle,
+            handle: MetricsHandle { shared },
             publish_timer,
-            sink,
         }
     }
 
@@ -801,17 +842,11 @@ impl MetricsRegistry {
         self.handle.clone()
     }
 
-    /// Stops the publish timer and the background task, publishing once
-    /// more first so the final snapshot reflects everything queued before
-    /// this call.
-    ///
-    /// Uses a blocking send rather than `try_send`, which could drop this
-    /// final publish under a full queue exactly when there is a backlog to
-    /// report.
-    pub async fn join(self) {
+    /// Stops the publish timer after publishing once more, so the final
+    /// snapshot reflects every observation recorded before this call.
+    pub fn shutdown(self) {
         self.publish_timer.abort();
-        let _ = self.handle.sender.send(MetricEvent::Publish).await;
-        self.sink.join().await;
+        self.handle.publish_now();
     }
 }
 
@@ -845,11 +880,11 @@ mod tests {
 
         assert_eq!(handle.snapshot(), MetricsSnapshot::default());
 
-        registry.join().await;
+        registry.shutdown();
     }
 
     #[tokio::test]
-    async fn join_publishes_pending_observations_before_stopping() {
+    async fn shutdown_publishes_observations_recorded_before_it() {
         let registry = MetricsRegistry::spawn();
         let handle = registry.handle();
 
@@ -858,7 +893,7 @@ mod tests {
         handle.set_gauge(&TEST_GAUGE, NO_ATTRS, 42.0);
         handle.observe_histogram(&TEST_HISTOGRAM, NO_ATTRS, 0.002);
 
-        registry.join().await;
+        registry.shutdown();
 
         let snapshot = handle.snapshot();
         let counter = snapshot
@@ -891,7 +926,7 @@ mod tests {
         handle.increment_counter(&TEST_COUNTER, &[("transport", "tcp")], 1);
         handle.increment_counter(&TEST_COUNTER, TRANSPORT_UDP, 4);
 
-        registry.join().await;
+        registry.shutdown();
 
         let snapshot = handle.snapshot();
         let udp = snapshot
@@ -918,7 +953,7 @@ mod tests {
         handle.observe_histogram(&TEST_HISTOGRAM, NO_ATTRS, 0.0007);
         handle.observe_histogram(&TEST_HISTOGRAM, NO_ATTRS, 0.2);
 
-        registry.join().await;
+        registry.shutdown();
 
         let histogram = handle
             .snapshot()
@@ -948,7 +983,7 @@ mod tests {
 
         handle.observe_histogram(&TEST_HISTOGRAM, NO_ATTRS, 5.0);
 
-        registry.join().await;
+        registry.shutdown();
 
         let histogram = handle
             .snapshot()
@@ -978,7 +1013,7 @@ mod tests {
         handle.set_gauge(&TEST_GAUGE, NO_ATTRS, 1.5);
         handle.observe_histogram(&TEST_HISTOGRAM, NO_ATTRS, 0.02);
 
-        registry.join().await;
+        registry.shutdown();
 
         let text = handle.snapshot().to_prometheus_text();
         assert!(text.contains("# TYPE test_queries_total counter"));
@@ -1000,7 +1035,7 @@ mod tests {
         handle.increment_counter(&TEST_COUNTER, TRANSPORT_UDP, 3);
         handle.observe_histogram(&TEST_HISTOGRAM, TRANSPORT_UDP, 0.02);
 
-        registry.join().await;
+        registry.shutdown();
 
         let text = handle.snapshot().to_prometheus_text();
         assert!(text.contains("test_queries_total{transport=\"udp\"} 3"));
@@ -1014,56 +1049,104 @@ mod tests {
     async fn prometheus_text_includes_target_info_resource_gauge() {
         let registry = MetricsRegistry::spawn();
         let handle = registry.handle();
-        registry.join().await;
+        registry.shutdown();
 
         let text = handle.snapshot().to_prometheus_text();
         assert!(text.contains("# TYPE target_info gauge"));
         assert!(text.contains("service_name=\"ixtr\""));
     }
 
-    #[tokio::test]
-    async fn overload_drops_observations_instead_of_blocking_the_caller() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn observations_from_many_threads_are_all_counted() {
         let registry = MetricsRegistry::spawn();
-        let handle = registry.handle();
-
-        // Far more than QUEUE_SIZE, sent without ever needing to wait: proves
-        // increment_counter cannot block the caller under sustained load.
-        for _ in 0..QUEUE_SIZE * 4 {
-            handle.increment_counter(&TEST_COUNTER, NO_ATTRS, 1);
+        let threads: Vec<_> = (0..STRIPES + 4)
+            .map(|_| {
+                let handle = registry.handle();
+                std::thread::spawn(move || {
+                    for _ in 0..1000 {
+                        handle.increment_counter(&TEST_COUNTER, NO_ATTRS, 1);
+                        handle.observe_histogram(&TEST_HISTOGRAM, NO_ATTRS, 0.25);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
         }
+        let handle = registry.handle();
+        registry.shutdown();
 
-        registry.join().await;
-
-        let total = handle
-            .snapshot()
+        let snapshot = handle.snapshot();
+        let expected = (STRIPES as u64 + 4) * 1000;
+        let counter = snapshot
             .counters
-            .into_iter()
-            .find(|p| p.name == "test.queries")
-            .map(|p| p.value);
-        assert!(total.is_some_and(|n| n > 0 && n <= (QUEUE_SIZE * 4) as u64));
+            .iter()
+            .find(|p| p.name == TEST_COUNTER.name)
+            .expect("counter recorded");
+        assert_eq!(counter.value, expected);
+        let histogram = snapshot
+            .histograms
+            .iter()
+            .find(|p| p.name == TEST_HISTOGRAM.name)
+            .expect("histogram recorded");
+        assert_eq!(histogram.count, expected);
+        assert_eq!(histogram.sum, expected as f64 * 0.25);
     }
 
     #[tokio::test]
-    async fn overload_is_reported_via_ixtr_metrics_dropped() {
+    async fn equal_attributes_from_different_statics_are_one_series() {
+        static FIRST: MetricAttributes = &[("transport", "udp")];
+        static SECOND: MetricAttributes = &[("transport", "udp")];
         let registry = MetricsRegistry::spawn();
         let handle = registry.handle();
 
-        for _ in 0..QUEUE_SIZE * 4 {
-            handle.increment_counter(&TEST_COUNTER, NO_ATTRS, 1);
-        }
+        handle.increment_counter(&TEST_COUNTER, FIRST, 1);
+        handle.increment_counter(&TEST_COUNTER, SECOND, 2);
 
-        registry.join().await;
+        registry.shutdown();
 
-        let dropped = handle
+        let series: Vec<_> = handle
             .snapshot()
             .counters
             .into_iter()
-            .find(|p| p.name == "ixtr.metrics.dropped")
+            .filter(|p| p.name == TEST_COUNTER.name)
+            .collect();
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].value, 3);
+    }
+
+    #[tokio::test]
+    async fn a_new_registry_does_not_see_an_earlier_registrys_series() {
+        let first = MetricsRegistry::spawn();
+        first.handle().increment_counter(&TEST_COUNTER, NO_ATTRS, 5);
+        first.shutdown();
+
+        let second = MetricsRegistry::spawn();
+        let handle = second.handle();
+        handle.increment_counter(&TEST_COUNTER, NO_ATTRS, 1);
+        second.shutdown();
+
+        let value = handle
+            .snapshot()
+            .counters
+            .into_iter()
+            .find(|p| p.name == TEST_COUNTER.name)
             .map(|p| p.value);
-        assert!(
-            dropped.is_some_and(|n| n > 0),
-            "queue overload must be visible via ixtr.metrics.dropped"
-        );
+        assert_eq!(value, Some(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "more than")]
+    fn a_histogram_with_too_many_buckets_is_refused() {
+        static WIDE: HistogramDescriptor = HistogramDescriptor {
+            name: "test.wide",
+            unit: "1",
+            description: "test histogram with too many buckets",
+            buckets: &[
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+            ],
+        };
+        HistogramSeries::new(&WIDE);
     }
 
     #[tokio::test]
@@ -1071,11 +1154,9 @@ mod tests {
         let registry = MetricsRegistry::spawn();
         let handle = registry.handle();
 
-        handle
-            .register_observable_gauge(&TEST_GAUGE, NO_ATTRS, || 42.0)
-            .await;
+        handle.register_observable_gauge(&TEST_GAUGE, NO_ATTRS, || 42.0);
 
-        registry.join().await;
+        registry.shutdown();
 
         let value = handle
             .snapshot()
@@ -1093,18 +1174,16 @@ mod tests {
         let total = Arc::new(AtomicU64::new(7));
 
         let total_for_callback = Arc::clone(&total);
-        handle
-            .register_observable_counter(&TEST_COUNTER, NO_ATTRS, move || {
-                total_for_callback.load(Ordering::Relaxed)
-            })
-            .await;
-        handle.publish_now().await;
+        handle.register_observable_counter(&TEST_COUNTER, NO_ATTRS, move || {
+            total_for_callback.load(Ordering::Relaxed)
+        });
+        handle.publish_now();
 
         // The callback returns the absolute cumulative total, so a later publish
         // must overwrite rather than add to the previous reading: if it wrongly
         // accumulated, this second tick would report 18 instead of 11.
         total.store(11, Ordering::Relaxed);
-        registry.join().await;
+        registry.shutdown();
 
         let value = handle
             .snapshot()
@@ -1120,9 +1199,9 @@ mod tests {
         let registry = MetricsRegistry::spawn();
         let handle = registry.handle();
 
-        handle.pre_register_counter(&TEST_COUNTER, NO_ATTRS).await;
+        handle.pre_register_counter(&TEST_COUNTER, NO_ATTRS);
 
-        registry.join().await;
+        registry.shutdown();
 
         let point = handle
             .snapshot()
@@ -1139,9 +1218,9 @@ mod tests {
         let handle = registry.handle();
 
         handle.increment_counter(&TEST_COUNTER, NO_ATTRS, 5);
-        handle.pre_register_counter(&TEST_COUNTER, NO_ATTRS).await;
+        handle.pre_register_counter(&TEST_COUNTER, NO_ATTRS);
 
-        registry.join().await;
+        registry.shutdown();
 
         let point = handle
             .snapshot()
@@ -1160,11 +1239,9 @@ mod tests {
         let registry = MetricsRegistry::spawn();
         let handle = registry.handle();
 
-        handle
-            .pre_register_histogram(&TEST_HISTOGRAM, NO_ATTRS)
-            .await;
+        handle.pre_register_histogram(&TEST_HISTOGRAM, NO_ATTRS);
 
-        registry.join().await;
+        registry.shutdown();
 
         let point = handle
             .snapshot()

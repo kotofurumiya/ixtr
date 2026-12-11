@@ -311,16 +311,12 @@ pub static DNS_CACHE_INSERT_REJECTED: MetricDescriptor = MetricDescriptor {
 /// [`MetricsHandle::register_observable_gauge`] /
 /// [`MetricsHandle::register_observable_counter`], and already read a live
 /// value from the moment they are registered.
-pub async fn register_all(handle: &MetricsHandle) {
+pub fn register_all(handle: &MetricsHandle) {
     for transport in [Transport::Udp, Transport::Tcp] {
-        handle
-            .pre_register_counter(&DNS_QUERY_COUNT, dns_query_count_attrs(transport))
-            .await;
+        handle.pre_register_counter(&DNS_QUERY_COUNT, dns_query_count_attrs(transport));
     }
-    handle
-        .pre_register_histogram(&DNS_QUERY_DURATION, &[])
-        .await;
-    handle.pre_register_histogram(&DNS_RESPONSE_SIZE, &[]).await;
+    handle.pre_register_histogram(&DNS_QUERY_DURATION, &[]);
+    handle.pre_register_histogram(&DNS_RESPONSE_SIZE, &[]);
 
     for record_type in [
         RecordType::A,
@@ -341,12 +337,10 @@ pub async fn register_all(handle: &MetricsHandle) {
         RecordType::SVCB,
         RecordType::HTTPS,
     ] {
-        handle
-            .pre_register_counter(
-                &DNS_QUERY_TYPE_COUNT,
-                dns_query_type_count_attrs(record_type),
-            )
-            .await;
+        handle.pre_register_counter(
+            &DNS_QUERY_TYPE_COUNT,
+            dns_query_type_count_attrs(record_type),
+        );
     }
 
     for rcode in [
@@ -357,9 +351,7 @@ pub async fn register_all(handle: &MetricsHandle) {
         ResponseCode::Refused,
         ResponseCode::NotImplemented,
     ] {
-        handle
-            .pre_register_counter(&DNS_RESPONSE_COUNT, dns_response_count_attrs(rcode))
-            .await;
+        handle.pre_register_counter(&DNS_RESPONSE_COUNT, dns_response_count_attrs(rcode));
     }
 
     for result in [
@@ -367,28 +359,20 @@ pub async fn register_all(handle: &MetricsHandle) {
         CacheLookupResult::Miss,
         CacheLookupResult::FastpathHit,
     ] {
-        handle
-            .pre_register_counter(&DNS_CACHE_LOOKUP, dns_cache_lookup_attrs(result))
-            .await;
+        handle.pre_register_counter(&DNS_CACHE_LOOKUP, dns_cache_lookup_attrs(result));
     }
 
     for reason in [DroppedReason::ParseError, DroppedReason::RateLimited] {
-        handle
-            .pre_register_counter(&DNS_QUERY_DROPPED, dns_query_dropped_attrs(reason))
-            .await;
+        handle.pre_register_counter(&DNS_QUERY_DROPPED, dns_query_dropped_attrs(reason));
     }
 
     for outcome in [UpstreamOutcome::Success, UpstreamOutcome::Error] {
-        handle
-            .pre_register_counter(
-                &DNS_UPSTREAM_REQUEST_COUNT,
-                dns_upstream_request_count_attrs(outcome),
-            )
-            .await;
+        handle.pre_register_counter(
+            &DNS_UPSTREAM_REQUEST_COUNT,
+            dns_upstream_request_count_attrs(outcome),
+        );
     }
-    handle
-        .pre_register_histogram(&DNS_UPSTREAM_DURATION, &[])
-        .await;
+    handle.pre_register_histogram(&DNS_UPSTREAM_DURATION, &[]);
 
     use crate::dns::dnssec::ValidationState;
     for state in [
@@ -397,12 +381,10 @@ pub async fn register_all(handle: &MetricsHandle) {
         ValidationState::Bogus,
         ValidationState::Indeterminate,
     ] {
-        handle
-            .pre_register_counter(
-                &DNS_DNSSEC_VALIDATION_COUNT,
-                dns_dnssec_validation_count_attrs(state),
-            )
-            .await;
+        handle.pre_register_counter(
+            &DNS_DNSSEC_VALIDATION_COUNT,
+            dns_dnssec_validation_count_attrs(state),
+        );
     }
 }
 
@@ -549,8 +531,8 @@ mod tests {
     async fn register_all_seeds_every_series_it_claims_to() {
         let registry = MetricsRegistry::spawn();
         let handle = registry.handle();
-        register_all(&handle).await;
-        registry.join().await;
+        register_all(&handle);
+        registry.shutdown();
 
         let snapshot = handle.snapshot();
         assert!(
