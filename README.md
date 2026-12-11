@@ -197,7 +197,7 @@ Compose.
 | `IXTR_RESOLVER_ROOT_HINTS_PATH` | *(none)* | File path or HTTP(S) URL to an RFC 1035 zone file listing root hints; required when `IXTR_RESOLVER_MODE=iterative`, ignored otherwise. Read once at startup; priming queries (RFC 9609) keep the list current afterwards |
 | `IXTR_UDP_CONCURRENT_MAX` | `4096` | Max UDP queries processed at once outside the receive loop (cache hits on the fast path are not counted); queries beyond it are dropped |
 | `IXTR_UDP_READ_TIMEOUT_MS` | `500` | UDP read timeout in milliseconds |
-| `IXTR_UDP_SEND_WORKERS` | *(auto)* | Dedicated UDP send-to workers; defaults to `(dns_max_threads / 2).max(1)` |
+| `IXTR_UDP_SEND_WORKERS` | *(auto)* | Dedicated UDP send-to workers; defaults to `IXTR_DNS_MAX_THREADS` |
 | `IXTR_TCP_CONNECTIONS_MAX` | `1000` | Max simultaneous TCP connections |
 | `IXTR_TCP_READ_TIMEOUT_MS` | `500` | TCP read timeout in milliseconds |
 | `IXTR_TCP_MESSAGE_BYTES_MAX` | `4096` | Max DNS message size accepted over TCP in bytes |

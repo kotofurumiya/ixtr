@@ -103,7 +103,8 @@ pub struct UdpConfig {
     pub concurrent_max: usize,
     /// Milliseconds to wait for a UDP datagram read before discarding it.
     pub read_timeout_ms: u64,
-    /// Number of dedicated `send_to` worker tasks.
+    /// Number of dedicated `send_to` worker tasks. Defaults to
+    /// [`UdpConfig::default_send_workers`].
     pub send_workers: usize,
     /// Maximum queries per second accepted from a single source, an IPv4
     /// address or an IPv6 /64 (0 = disabled).
@@ -122,7 +123,7 @@ impl Default for UdpConfig {
             worker_threads,
             concurrent_max: 4096,
             read_timeout_ms: 500,
-            send_workers: (worker_threads / 2).max(1),
+            send_workers: Self::default_send_workers(worker_threads),
             rate_limit_per_sec: 100,
             rate_limit_slip: 2,
         }
@@ -133,6 +134,18 @@ impl UdpConfig {
     /// Returns the UDP binding address as a `host:port` string.
     pub fn bind_address(&self) -> String {
         format!("{}:{}", self.bind_host, self.bind_port)
+    }
+
+    /// Returns the send worker count used when none is configured: one per
+    /// worker thread.
+    ///
+    /// On loopback and fast links, `sendto` also runs the delivery to the
+    /// receiving socket, so sending a reply costs more CPU than receiving the
+    /// query. Fewer send workers than receive workers caps cache-hit
+    /// throughput at what the send side can push, and replies queue in the
+    /// unbounded send channels meanwhile.
+    pub fn default_send_workers(worker_threads: usize) -> usize {
+        worker_threads.max(1)
     }
 
     pub fn from_env(on_warn: &mut impl FnMut(&str)) -> Self {
@@ -146,7 +159,7 @@ impl UdpConfig {
             on_warn,
         );
 
-        // Explicit value → clamp to minimum 1; unset/invalid → auto-calculate from worker_threads.
+        // Explicit value → clamp to minimum 1; unset/invalid → derive from worker_threads.
         let send_workers = env::var("IXTR_UDP_SEND_WORKERS")
             .ok()
             .and_then(|v| match v.parse::<usize>() {
@@ -158,7 +171,7 @@ impl UdpConfig {
                     None
                 }
             })
-            .unwrap_or_else(|| (worker_threads / 2).max(1));
+            .unwrap_or_else(|| Self::default_send_workers(worker_threads));
 
         Self {
             bind_host,
@@ -671,14 +684,11 @@ mod tests {
     }
 
     #[test]
-    fn udp_send_workers_auto_calculated_at_construction() {
-        // Default: (4/2).max(1) = 2
-        assert_eq!(IxtrServerConfig::default().udp.send_workers, 2);
-
-        let mut c = IxtrServerConfig::default();
-        c.udp.worker_threads = 8;
-        c.udp.send_workers = 8 / 2; // 4, always >= 1 for threads >= 2
-        assert_eq!(c.udp.send_workers, 4);
+    fn udp_send_workers_default_to_one_per_worker_thread() {
+        let c = IxtrServerConfig::default();
+        assert_eq!(c.udp.send_workers, c.udp.worker_threads);
+        assert_eq!(UdpConfig::default_send_workers(8), 8);
+        assert_eq!(UdpConfig::default_send_workers(0), 1);
     }
 
     #[test]
@@ -920,10 +930,10 @@ mod tests {
         with_var("IXTR_UDP_SEND_WORKERS", "0", || {
             assert_eq!(IxtrServerConfig::from_env(|_| {}).udp.send_workers, 1);
         });
-        // IXTR_UDP_SEND_WORKERS - invalid value auto-calculates from worker_threads
+        // IXTR_UDP_SEND_WORKERS - invalid value falls back to one per worker thread
         with_var("IXTR_UDP_SEND_WORKERS", "not_a_number", || {
             let c = IxtrServerConfig::from_env(|_| {});
-            assert_eq!(c.udp.send_workers, (c.udp.worker_threads / 2).max(1));
+            assert_eq!(c.udp.send_workers, c.udp.worker_threads);
         });
 
         // IXTR_API_KEY - set value is stored
