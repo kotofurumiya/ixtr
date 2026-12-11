@@ -237,8 +237,9 @@ async fn instance_with_readiness_check_is_gated_until_probe_succeeds() {
         "instance with an unconfirmed readiness probe must not resolve"
     );
 
-    // Flip the probe to healthy; the next probe tick (<=100ms + jitter) must pick
-    // it up and resync the DNS-visible record set.
+    // Flip the probe to healthy. The start jitter has already elapsed, so the
+    // next probe runs within one interval (100ms) and must resync the
+    // DNS-visible record set.
     healthy.store(true, std::sync::atomic::Ordering::SeqCst);
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
