@@ -1,30 +1,29 @@
+//! Metrics endpoints for monitoring tooling.
+//!
+//! Both endpoints require the API key. Metric counts reveal traffic volume,
+//! cache behaviour and upstream failures, which is more than an
+//! unauthenticated network peer should learn about the server.
+
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, http::header};
 
 use crate::apiserver::api_server::AppState;
+use crate::apiserver::auth::AuthToken;
 use crate::apiserver::models::ErrorBody;
 use crate::server::store::DnsStore;
 use crate::utils::time::Clock;
 
-/// Both endpoints below are read-only and already unauthenticated, so
-/// allowing cross-origin reads adds no exposure beyond what `curl` already
-/// has; it only lets browser-based tooling (dashboards, Grafana panels)
-/// fetch them without a same-origin proxy.
-const ALLOW_ANY_ORIGIN: (header::HeaderName, &str) = (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
-
 /// `GET /metrics` - the latest published metrics snapshot as JSON.
-///
-/// Unauthenticated, like `/healthcheck`: this is operational data meant to
-/// be scraped by monitoring tooling running alongside the server, not a
-/// managed resource under `/api/v1`.
-pub async fn json<S: DnsStore, C: Clock>(State(state): State<AppState<S, C>>) -> Response {
+pub async fn json<S: DnsStore, C: Clock>(
+    _auth: AuthToken,
+    State(state): State<AppState<S, C>>,
+) -> Response {
     match &state.metrics {
-        Some(metrics) => ([ALLOW_ANY_ORIGIN], Json(metrics.snapshot())).into_response(),
+        Some(metrics) => Json(metrics.snapshot()).into_response(),
         None => (
             StatusCode::NOT_FOUND,
-            [ALLOW_ANY_ORIGIN],
             Json(ErrorBody::new("metrics collection is disabled")),
         )
             .into_response(),
@@ -33,17 +32,17 @@ pub async fn json<S: DnsStore, C: Clock>(State(state): State<AppState<S, C>>) ->
 
 /// `GET /metrics/prometheus` - the latest published metrics snapshot in
 /// Prometheus text exposition format.
-pub async fn prometheus<S: DnsStore, C: Clock>(State(state): State<AppState<S, C>>) -> Response {
+pub async fn prometheus<S: DnsStore, C: Clock>(
+    _auth: AuthToken,
+    State(state): State<AppState<S, C>>,
+) -> Response {
     match &state.metrics {
         Some(metrics) => (
-            [
-                (header::CONTENT_TYPE, "text/plain; version=0.0.4"),
-                ALLOW_ANY_ORIGIN,
-            ],
+            [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
             metrics.snapshot().to_prometheus_text(),
         )
             .into_response(),
-        None => (StatusCode::NOT_FOUND, [ALLOW_ANY_ORIGIN]).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -99,13 +98,13 @@ mod tests {
 
     #[tokio::test]
     async fn json_returns_not_found_when_metrics_are_disabled() {
-        let response = json(State(test_state(None))).await;
+        let response = json(AuthToken, State(test_state(None))).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn prometheus_returns_not_found_when_metrics_are_disabled() {
-        let response = prometheus(State(test_state(None))).await;
+        let response = prometheus(AuthToken, State(test_state(None))).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
@@ -116,7 +115,7 @@ mod tests {
         handle.increment_counter(&TEST_COUNTER, &[], 3);
         registry.join().await;
 
-        let response = json(State(test_state(Some(handle)))).await;
+        let response = json(AuthToken, State(test_state(Some(handle)))).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -135,7 +134,7 @@ mod tests {
         handle.increment_counter(&TEST_COUNTER, &[], 3);
         registry.join().await;
 
-        let response = prometheus(State(test_state(Some(handle)))).await;
+        let response = prometheus(AuthToken, State(test_state(Some(handle)))).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();

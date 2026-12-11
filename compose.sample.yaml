@@ -49,7 +49,7 @@ services:
       IXTR_API_ENABLE: "true"
       IXTR_API_BIND_HOST: "0.0.0.0"
       IXTR_API_BIND_PORT: "8853"
-      # IXTR_API_KEY: ""  # bearer token; empty disables auth
+      # IXTR_API_KEY: ""  # bearer token; unset or empty rejects every request except /healthcheck
 
   service:
     profiles: ["service"]
