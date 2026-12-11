@@ -72,9 +72,11 @@ impl delegate::UdpSender for UdpSendHandle {
 
 /// Binds `n` UDP sockets to `addr` and returns receive handles with the resolved address.
 ///
-/// On Unix, all sockets share the same port via `SO_REUSEPORT`; the OS distributes
-/// datagrams across them by source-address hash.  On other platforms, `n` is ignored
-/// and a single socket is returned.
+/// On Unix, when `n` is above 1, all sockets share the same port via
+/// `SO_REUSEPORT`; the OS distributes datagrams across them by source-address
+/// hash. A single socket is bound without it, so binding port 0 always yields a
+/// port no other socket holds. On other platforms, `n` is ignored and a single
+/// socket is returned.
 ///
 /// The transport layer performs no logging; callers should log after a successful bind.
 pub async fn bind_udp(addr: &str, n: usize) -> Result<(Vec<UdpTransport>, SocketAddr), IxtrError> {
@@ -100,7 +102,13 @@ fn bind_udp_reuseport(addr: &str, n: usize) -> Result<(Vec<UdpTransport>, Socket
     let make_sock = |bind_addr: &str| -> Result<UdpSocket, IxtrError> {
         let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
             .map_err(|e| bind_err(Box::new(e)))?;
-        s.set_reuse_port(true).map_err(|e| bind_err(Box::new(e)))?;
+        // Linux may hand an ephemeral port already held by another
+        // SO_REUSEPORT socket of the same user, and then splits that port's
+        // datagrams between the two. Opt in only when the port is meant to be
+        // shared.
+        if n > 1 {
+            s.set_reuse_port(true).map_err(|e| bind_err(Box::new(e)))?;
+        }
         s.set_nonblocking(true).map_err(|e| bind_err(Box::new(e)))?;
         let sa: SocketAddr = bind_addr.parse().map_err(|e| bind_err(Box::new(e)))?;
         s.bind(&sa.into()).map_err(|e| bind_err(Box::new(e)))?;

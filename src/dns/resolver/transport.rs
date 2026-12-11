@@ -260,10 +260,13 @@ impl DnsTransport {
         })
     }
 
-    /// Binds a non-blocking UDP socket to an ephemeral port.
+    /// Binds a non-blocking UDP socket to an ephemeral port that no other
+    /// socket holds.
     ///
-    /// On Unix, `SO_REUSEPORT` allows multiple per-thread sockets to share the
-    /// same local port for kernel-level receive distribution.
+    /// The socket deliberately goes without `SO_REUSEPORT`: on Linux an
+    /// ephemeral bind with it may share a port with another such socket, which
+    /// splits replies between them and narrows source port randomization
+    /// (RFC 5452 §9.2).
     fn bind_socket(target: SocketAddr) -> io::Result<std::net::UdpSocket> {
         let domain = if target.is_ipv4() {
             Domain::IPV4
@@ -271,10 +274,6 @@ impl DnsTransport {
             Domain::IPV6
         };
         let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-
-        #[cfg(unix)]
-        sock.set_reuse_port(true)?;
-
         sock.set_nonblocking(true)?;
         let bind_addr: SocketAddr = if target.is_ipv4() {
             "0.0.0.0:0".parse().unwrap()

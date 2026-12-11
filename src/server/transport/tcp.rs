@@ -116,9 +116,11 @@ impl TcpAcceptor {
 
 /// Binds `n` TCP listeners to `addr` and returns listener handles.
 ///
-/// On Unix, all listeners share the same port via `SO_REUSEPORT`; the OS distributes
-/// incoming connections across them without a shared accept lock.  On other platforms,
-/// `n` is ignored and a single listener is returned.
+/// On Unix, when `n` is above 1, all listeners share the same port via
+/// `SO_REUSEPORT`; the OS distributes incoming connections across them without a
+/// shared accept lock. A single listener is bound without it, so binding port 0
+/// always yields a port no other listener holds. On other platforms, `n` is
+/// ignored and a single listener is returned.
 pub async fn bind_tcp(addr: &str, n: usize) -> Result<Vec<TcpAcceptor>, IxtrError> {
     #[cfg(unix)]
     {
@@ -142,7 +144,13 @@ fn bind_tcp_reuseport(addr: &str, n: usize) -> Result<Vec<TcpAcceptor>, IxtrErro
     let make_listener = |bind_addr: &str| -> Result<TcpListener, IxtrError> {
         let s = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
             .map_err(|e| bind_err(Box::new(e)))?;
-        s.set_reuse_port(true).map_err(|e| bind_err(Box::new(e)))?;
+        // Linux may hand an ephemeral port already held by another
+        // SO_REUSEPORT listener of the same user, and then splits that port's
+        // connections between the two. Opt in only when the port is meant to
+        // be shared.
+        if n > 1 {
+            s.set_reuse_port(true).map_err(|e| bind_err(Box::new(e)))?;
+        }
         s.set_nonblocking(true).map_err(|e| bind_err(Box::new(e)))?;
         let sa: SocketAddr = bind_addr.parse().map_err(|e| bind_err(Box::new(e)))?;
         s.bind(&sa.into()).map_err(|e| bind_err(Box::new(e)))?;
