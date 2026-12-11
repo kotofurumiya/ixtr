@@ -39,6 +39,8 @@ Issues and pull requests are not accepted at this time.
   - Per-source-IP rate limiting
 - DNS Resolution
   - Forwarding and iterative modes
+  - Root server list kept current by priming queries (RFC 9609) in iterative mode
+  - Upstream replies matched to the query by ID, name, class, and type (RFC 5452)
   - Response caching (positive and negative, per RFC 2308)
   - DNSSEC chain validation against the root trust anchors
   - DO/AD/CD bit handling per RFC 4035
@@ -86,12 +88,14 @@ IXTR_RESOLVER_UPSTREAMS="8.8.8.8,1.1.1.1" \
 ixtr serve
 ```
 
-With iterative resolver (no upstream dependency):
+With iterative resolver (no upstream dependency). Root hints are required; a
+file path works as well as a URL:
 
 ```sh
 IXTR_DNS_BIND_HOST=127.0.0.1 \
 IXTR_DNS_BIND_PORT=53 \
 IXTR_RESOLVER_MODE=iterative \
+IXTR_RESOLVER_ROOT_HINTS_PATH=https://www.internic.net/domain/named.root \
 ixtr serve
 ```
 
@@ -188,9 +192,9 @@ Compose.
 | `IXTR_RESOLVER_UPSTREAM_TIMEOUT_MS` | `5000` | How long each upstream exchange waits for a reply (milliseconds) |
 | `IXTR_RESOLVER_FAILURE_CACHE_SEC` | `5` | How long a query that failed upstream (timeout or unusable reply) is answered with SERVFAIL without going upstream again, after its first failure (seconds). Each consecutive failure doubles the duration up to `IXTR_RESOLVER_FAILURE_CACHE_MAX_SEC` (RFC 9520) |
 | `IXTR_RESOLVER_FAILURE_CACHE_MAX_SEC` | `300` | Longest failure cache duration (seconds, capped at 300 per RFC 9520) |
-| `IXTR_RESOLVER_SOCKET_POOL_PER_THREAD` | `8` | Upstream UDP sockets per thread (forwarding mode only) |
+| `IXTR_RESOLVER_SOCKET_POOL_PER_THREAD` | `8` | Upstream UDP sockets per thread, per upstream server |
 | `IXTR_RESOLVER_SOCKET_POOL_MAX` | *(unlimited)* | Hard cap on total upstream sockets (forwarding mode only) |
-| `IXTR_RESOLVER_ROOT_HINTS_PATH` | *(none)* | File path or HTTP(S) URL to an RFC 1035 zone file listing root hints; required when `IXTR_RESOLVER_MODE=iterative`, ignored otherwise |
+| `IXTR_RESOLVER_ROOT_HINTS_PATH` | *(none)* | File path or HTTP(S) URL to an RFC 1035 zone file listing root hints; required when `IXTR_RESOLVER_MODE=iterative`, ignored otherwise. Read once at startup; priming queries (RFC 9609) keep the list current afterwards |
 | `IXTR_UDP_CONCURRENT_MAX` | `4096` | Max UDP queries processed at once outside the receive loop (cache hits on the fast path are not counted); queries beyond it are dropped |
 | `IXTR_UDP_READ_TIMEOUT_MS` | `500` | UDP read timeout in milliseconds |
 | `IXTR_UDP_SEND_WORKERS` | *(auto)* | Dedicated UDP send-to workers; defaults to `(dns_max_threads / 2).max(1)` |
