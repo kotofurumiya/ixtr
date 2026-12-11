@@ -608,3 +608,53 @@ async fn glueless_ns_is_not_resolved_while_a_known_server_answers() {
         "the glue-less NS name must not be looked up while a known server answers"
     );
 }
+
+/// A glue-less NS name is looked up for both A and AAAA, so a name server
+/// keeps its IPv6 addresses even when it also has IPv4 ones.
+///
+/// Both addresses are documentation addresses that never answer; the point is
+/// which record types are asked for, and that the result is reused afterwards.
+#[tokio::test]
+async fn glueless_ns_is_looked_up_for_both_address_families() {
+    let (addr, received) = spawn_scripted_server(|request| {
+        let question = &request.questions[0];
+        let qname = question.name.to_string();
+        if qname.trim_end_matches('.') != "ns.dual.test" {
+            let referral = vec![ns_record("target.test", "ns.dual.test")];
+            return response(request, ResponseCode::NoError, vec![], referral);
+        }
+        let rdata = match question.record_type {
+            RecordType::A => vec![192, 0, 2, 1],
+            RecordType::AAAA => {
+                let ip: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+                ip.octets().to_vec()
+            }
+            _ => return response(request, ResponseCode::NoError, vec![], vec![]),
+        };
+        let answer = DnsResourceRecord::new(
+            Domain::new("ns.dual.test"),
+            question.record_type,
+            RecordClass::IN,
+            300,
+            rdata,
+        );
+        response(request, ResponseCode::NoError, vec![answer], vec![])
+    })
+    .await;
+
+    let resolver = IterativeResolver::new(1)
+        .with_root_hints(vec![addr])
+        .with_upstream_timeout(Duration::from_millis(50));
+    for (id, qname) in [(1, "a.target.test"), (2, "b.target.test")] {
+        let query = DnsMessage::query(id, qname, RecordType::A).to_bytes();
+        let _ = resolver.forward(&query).await;
+    }
+
+    for qtype in [RecordType::A, RecordType::AAAA] {
+        assert_eq!(
+            times_asked(&received, "ns.dual.test", qtype),
+            1,
+            "ns.dual.test {qtype:?} must be asked once and then reused"
+        );
+    }
+}
