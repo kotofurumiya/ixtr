@@ -373,8 +373,8 @@ impl<S: DnsStore, C: Clock> ApiServer<S, C> {
         let app = Router::new()
             // Unauthenticated liveness probe.
             .route("/healthcheck", get(healthcheck))
-            // Unauthenticated, like /healthcheck: operational data for monitoring
-            // tooling rather than a managed resource under /api/v1.
+            // Outside /api/v1 because metrics are operational data rather than
+            // a managed resource; the handlers still require the API key.
             .route("/metrics", get(metrics::json::<S, C>))
             .route("/metrics/prometheus", get(metrics::prometheus::<S, C>))
             .nest("/api/v1", api_v1)

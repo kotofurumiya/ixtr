@@ -272,6 +272,7 @@ async fn dns_query_is_reflected_in_metrics_endpoint() {
 
     let api_opts = ApiServerOpts::new(&config, Arc::clone(&zone_registry))
         .with_store(Arc::clone(&store))
+        .with_api_key(Some(helpers::TEST_API_KEY.to_string()))
         .with_metrics(metrics_registry.handle());
     let api_server = ApiServer::new_with_opts(api_opts);
     let (api_addr, _api_shutdown) = test_support::spawn_api_server(api_server).await;
@@ -302,6 +303,7 @@ async fn dns_query_is_reflected_in_metrics_endpoint() {
     loop {
         let body: serde_json::Value = client
             .get(format!("http://{api_addr}/metrics"))
+            .bearer_auth(helpers::TEST_API_KEY)
             .send()
             .await
             .expect("metrics request failed")
@@ -350,4 +352,39 @@ fn build_a_query(id: u16, domain: &str) -> Vec<u8> {
         additional: vec![],
     }
     .to_bytes()
+}
+
+/// Both metrics endpoints sit behind the same Bearer key as `/api/v1`, while
+/// `/healthcheck` stays open for liveness probes.
+#[tokio::test]
+async fn metrics_endpoints_require_the_api_key() {
+    let srv = helpers::spawn().await;
+    let client = reqwest::Client::new();
+
+    for path in ["/metrics", "/metrics/prometheus"] {
+        let url = format!("http://{}{path}", srv.addr);
+
+        let anonymous = client.get(&url).send().await.unwrap();
+        assert_eq!(anonymous.status(), 401, "{path} without a key");
+
+        let wrong = client.get(&url).bearer_auth("wrong").send().await.unwrap();
+        assert_eq!(wrong.status(), 401, "{path} with a wrong key");
+
+        // The test server has no metrics registry, so an authorized request
+        // gets past auth and reports collection as disabled.
+        let authed = client
+            .get(&url)
+            .bearer_auth(helpers::TEST_API_KEY)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), 404, "{path} with the key");
+    }
+
+    let health = client
+        .get(format!("http://{}/healthcheck", srv.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), 200);
 }

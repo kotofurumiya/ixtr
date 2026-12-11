@@ -87,9 +87,22 @@ curl -s "$BASE/healthcheck"
 ## Metrics
 
 Both metrics endpoints:
-- Are unauthenticated, like `/healthcheck`. They expose operational data meant for monitoring tooling, not a managed resource under `/api/v1`.
-- Allow cross-origin reads (`Access-Control-Allow-Origin: *`), so browser-based dashboards can fetch them directly.
-- Return `404` with the standard error body if metrics collection is disabled.
+- Require the same Bearer token as `/api/v1`. Metric counts reveal traffic volume and upstream failures, so they are not public.
+- Live outside `/api/v1` because they expose operational data for monitoring tooling, not a managed resource.
+- Return `404` if metrics collection is disabled.
+
+A Prometheus scrape job passes the token with `authorization`:
+
+```yaml
+scrape_configs:
+  - job_name: ixtr
+    metrics_path: /metrics/prometheus
+    authorization:
+      type: Bearer
+      credentials: <token>
+    static_configs:
+      - targets: ["ixtr:8853"]
+```
 
 ### GET `/metrics`
 
@@ -100,7 +113,7 @@ Attribute lists are `[key, value]` pairs rather than objects.
 `buckets` lists only finite upper bounds. The implicit `+Inf` bucket's cumulative count is not repeated there, since it always equals `count`.
 
 ```bash
-curl -s "$BASE/metrics"
+curl -s "$BASE/metrics" -H "Authorization: Bearer $TOKEN"
 ```
 
 ```json
@@ -132,7 +145,7 @@ Returns `200 OK` with the same snapshot rendered in [Prometheus text exposition 
 Content type: `text/plain; version=0.0.4`.
 
 ```bash
-curl -s "$BASE/metrics/prometheus"
+curl -s "$BASE/metrics/prometheus" -H "Authorization: Bearer $TOKEN"
 # dns_cache_entries 128
 # dns_query_count{transport="udp"} 42
 ```
@@ -504,7 +517,7 @@ Both routes take the same request body, shown in the minimal and full examples a
 | Type | Additional fields | Description |
 |---|---|---|
 | `"tcp"` | `host` (string), `port` (u16) | Opens a TCP connection to the given host and port |
-| `"http"` | `url` (string), `method` (`"get"` / `"head"` / `"post"`, optional) | Sends an HTTP request; 2xx = success. Default method is `get` |
+| `"http"` | `url` (string), `method` (`"get"` / `"head"` / `"post"`, optional) | Sends an HTTP request; 2xx = success. Redirects are followed only while they stay on the same host (up to 10); a redirect to another host is not followed and fails the probe. Default method is `get` |
 
 Readiness gates DNS eligibility. Liveness is informational only.
 
