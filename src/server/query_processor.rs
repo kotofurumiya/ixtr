@@ -406,12 +406,16 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
             return None;
         }
 
-        // Patch TXID, question, RA, and AD bits on a copy of the cached bytes and return directly.
+        // Patch TXID, question, and flags on a copy of the cached bytes and return directly.
         let mut patched = RawDnsWire::from_bytes(cached_bytes.to_vec());
         patched.set_transaction_id(u16::from_be_bytes([raw[0], raw[1]]));
         if let Some(question) = RawDnsWire::question(raw) {
             patched.set_question(question);
         }
+        // The cached bytes keep the RD and CD bits of whichever query filled the
+        // cache; this reply must carry this query's (RFC 1035 §4.1.1, RFC 4035 §3.2).
+        patched.set_recursion_desired(raw[2] & 0x01 != 0);
+        patched.set_checking_disabled(raw[3] & 0x10 != 0);
         patched.set_recursion_available(self.handler.has_resolver());
         patched.set_authentic_data(state == ValidationState::Secure);
         // RFC 1035 §3.2.1: a repeat cache hit must show the client how much of the
@@ -549,6 +553,22 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
         // outside its own zones: `name_exists` there only reflects whichever types a
         // client happened to query previously, not the true record set.
         let authoritative_for_qname = zone.is_some() || !self.handler.has_resolver();
+
+        // With complete knowledge of the name, a CNAME there is the answer for any
+        // other type: the client follows the alias itself (RFC 1034 §4.3.2 step
+        // 3a). A CNAME cached from upstream is not: a recursive server owes the
+        // client the records at the end of the chain, so that query goes upstream.
+        let qtype = RawDnsWire::qtype(raw).map(dns_message::RecordType::from_u16);
+        if authoritative_for_qname
+            && let Some(qtype) = qtype
+            && qtype != dns_message::RecordType::CNAME
+        {
+            let alias = self.store.lookup(&qname, dns_message::RecordType::CNAME);
+            if matches!(alias, LookupResult::RawWire { .. }) {
+                return alias;
+            }
+        }
+
         if authoritative_for_qname && self.store.name_exists(&qname) {
             let soa = zone.as_deref().and_then(|z| self.zone_registry.soa_rr(z));
             return LookupResult::Nodata {
@@ -593,10 +613,9 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
 
         // Non-recursive mode: check for an NS delegation cut (RFC 1034 §4.3.2) before
         // giving up. No cut found means the caller falls through to a bare Miss.
-        let Some(qtype) = RawDnsWire::qtype(raw) else {
+        let Some(qtype) = qtype else {
             return LookupResult::Miss;
         };
-        let qtype = dns_message::RecordType::from_u16(qtype);
         self.build_referral(&qname, qtype)
             .map(|wire| LookupResult::RawWire {
                 wire,
@@ -1876,11 +1895,11 @@ mod tests {
         reply.to_bytes()
     }
 
-    /// A cached CNAME also answers other types at its owner name, and the reply
-    /// must still repeat the asker's question rather than the CNAME query that
-    /// filled the cache (RFC 1035 §4.1.1).
+    /// A cached CNAME answers only CNAME queries. Any other type at the alias
+    /// needs the records at the end of the chain (RFC 1034 §4.3.2), so the
+    /// fastpath must miss and leave the query to resolution.
     #[tokio::test]
-    async fn cached_cname_reply_echoes_the_asker_question() {
+    async fn cached_cname_does_not_answer_other_types() {
         let alias = "www.example.com";
         let p = make_processor_with_resolver_and_validator(
             cname_upstream_response(alias, "target.example.net"),
@@ -1889,29 +1908,76 @@ mod tests {
         let cname_query = DnsMessage::query(1, alias, RecordType::CNAME).to_bytes();
         p.process_query(&cname_query, Transport::Udp, &peer()).await;
 
-        for qtype in [RecordType::DS, RecordType::TXT] {
-            let query = DnsMessage::query(2, "WWW.example.com", qtype).to_bytes();
-
-            let QueryResult::Response(resp) =
-                p.process_query(&query, Transport::Udp, &peer()).await
-            else {
-                panic!("expected Response for {qtype:?}");
-            };
-            assert_eq!(
-                RawDnsWire::question(&resp),
-                RawDnsWire::question(&query),
-                "full path must echo the {qtype:?} question"
+        for qtype in [RecordType::A, RecordType::DS, RecordType::TXT] {
+            let query = DnsMessage::query(2, alias, qtype).to_bytes();
+            assert!(
+                p.wire_fastpath(&query).is_none(),
+                "cached CNAME must not answer {qtype:?}"
             );
-            assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1);
+        }
+    }
 
+    /// A cache hit repeats the asker's question, including its letter case,
+    /// rather than the query that filled the cache (RFC 1035 §4.1.1).
+    #[tokio::test]
+    async fn cached_reply_echoes_the_asker_question() {
+        let alias = "www.example.com";
+        let p = make_processor_with_resolver_and_validator(
+            cname_upstream_response(alias, "target.example.net"),
+            Arc::new(NoopDnssecValidator),
+        );
+        let cname_query = DnsMessage::query(1, alias, RecordType::CNAME).to_bytes();
+        p.process_query(&cname_query, Transport::Udp, &peer()).await;
+
+        let query = DnsMessage::query(2, "WWW.Example.COM", RecordType::CNAME).to_bytes();
+        let QueryResult::Response(resp) = p.process_query(&query, Transport::Udp, &peer()).await
+        else {
+            panic!("expected Response");
+        };
+        assert_eq!(RawDnsWire::question(&resp), RawDnsWire::question(&query));
+
+        let resp = p.wire_fastpath(&query).expect("expected fastpath hit");
+        assert_eq!(RawDnsWire::question(&resp), RawDnsWire::question(&query));
+    }
+
+    /// The fastpath copies RD and CD from the query being answered (RFC 1035
+    /// §4.1.1, RFC 4035 §3.2), and never claims authority for a resolved answer
+    /// even when the upstream did.
+    #[tokio::test]
+    async fn fastpath_reply_flags_follow_the_query_not_the_cache() {
+        let name = "flags.example.com";
+        let mut upstream = DnsMessage::query(0, name, RecordType::A);
+        upstream.header.query_response = true;
+        upstream.header.authoritative_answer = true;
+        upstream.header.answer_count = 1;
+        upstream.answers.push(DnsResourceRecord::new(
+            Domain::new(name),
+            RecordType::A,
+            RecordClass::IN,
+            300,
+            vec![192, 0, 2, 1],
+        ));
+        let p = make_processor_with_resolver_and_validator(
+            upstream.to_bytes(),
+            Arc::new(NoopDnssecValidator),
+        );
+        let mut fill = DnsMessage::query(1, name, RecordType::A);
+        fill.header.recursion_desired = true;
+        fill.header.checking_disabled = true;
+        p.process_query(&fill.to_bytes(), Transport::Udp, &peer())
+            .await;
+
+        for (rd, cd) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut query = DnsMessage::query(2, name, RecordType::A);
+            query.header.recursion_desired = rd;
+            query.header.checking_disabled = cd;
             let resp = p
-                .wire_fastpath(&query)
-                .expect("expected fastpath hit on the cached CNAME");
-            assert_eq!(
-                RawDnsWire::question(&resp),
-                RawDnsWire::question(&query),
-                "fastpath must echo the {qtype:?} question"
-            );
+                .wire_fastpath(&query.to_bytes())
+                .expect("expected fastpath hit");
+            let header = DnsMessage::from_bytes(&resp).unwrap().header;
+            assert_eq!(header.recursion_desired, rd, "RD must mirror the query");
+            assert_eq!(header.checking_disabled, cd, "CD must mirror the query");
+            assert!(!header.authoritative_answer, "AA must be clear");
         }
     }
 }

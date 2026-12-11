@@ -458,23 +458,13 @@ impl<C: Clock> DnsCacheMemory<C> {
 
         let qt = qtype.to_u16();
 
-        if let Some(inner) = guard.typed.get(name) {
-            // Return immediately on any definitive answer for the requested type.
-            if let Some(e) = inner.get(&qt).filter(|e| !e.is_expired(now)) {
-                return e.to_lookup_result(now);
-            }
-
-            // RFC 1034 §3.6.2: when no record of the requested type exists, serve a
-            // CNAME stored at this name so the client can follow the alias chain.
-            // Not applicable when the client explicitly requested CNAME: that already missed.
-            if qtype != RecordType::CNAME {
-                let cname_qt = RecordType::CNAME.to_u16();
-                if let Some(e) = inner.get(&cname_qt).filter(|e| !e.is_expired(now))
-                    && matches!(e, CacheEntry::Positive { .. })
-                {
-                    return e.to_lookup_result(now);
-                }
-            }
+        if let Some(e) = guard
+            .typed
+            .get(name)
+            .and_then(|inner| inner.get(&qt))
+            .filter(|e| !e.is_expired(now))
+        {
+            return e.to_lookup_result(now);
         }
 
         LookupResult::Miss
@@ -504,18 +494,13 @@ impl<C: Clock> DnsCacheMemory<C> {
         {
             return e.to_lookup_result(now);
         }
-        if let Some(inner) = guard.typed.get(name) {
-            if let Some(e) = inner.get(&qt).filter(|e| !e.is_expired(now)) {
-                return e.to_lookup_result(now);
-            }
-            if qt != RecordType::CNAME.to_u16() {
-                let cname_qt = RecordType::CNAME.to_u16();
-                if let Some(e) = inner.get(&cname_qt).filter(|e| !e.is_expired(now))
-                    && matches!(e, CacheEntry::Positive { .. })
-                {
-                    return e.to_lookup_result(now);
-                }
-            }
+        if let Some(e) = guard
+            .typed
+            .get(name)
+            .and_then(|inner| inner.get(&qt))
+            .filter(|e| !e.is_expired(now))
+        {
+            return e.to_lookup_result(now);
         }
         LookupResult::Miss
     }

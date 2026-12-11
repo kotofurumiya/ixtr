@@ -13,6 +13,8 @@
 //!   cache-hit paths where the stored wire carries a different RD value.
 //! - Opcode: Must be copied from the query to the response unchanged.
 //! - RA bit: Must be 1 when a recursive resolver is configured; 0 otherwise.
+//! - AA bit: Set only for data this server is authoritative for, never on an
+//!   answer it resolved from another server.
 //!
 //! ## Test strategy
 //!
@@ -26,7 +28,9 @@ use super::super::helpers;
 
 use std::sync::Arc;
 
-use ixtr::dns::dns_message::{DnsMessage, Opcode, RecordType};
+use ixtr::dns::dns_message::{
+    DnsHeader, DnsMessage, DnsResourceRecord, Domain, Opcode, RecordClass, RecordType,
+};
 use ixtr::dns::dnssec::ValidationState;
 use ixtr::dns::resolver::FakeResolver;
 use ixtr::server::store::DnsStoreMemory;
@@ -210,4 +214,99 @@ async fn rfc1035_rd_bit_preserved_on_cache_hit() {
         msg.header.recursion_desired,
         "RD=1 from query must be preserved in a cache-hit response (RFC 1035 §4.1.1)"
     );
+}
+
+/// Builds an upstream A answer for `name` that claims authority (AA=1), as an
+/// authoritative server would send it to a resolver.
+fn authoritative_upstream_answer(name: &str) -> Vec<u8> {
+    let mut msg = DnsMessage::query(0, name, RecordType::A);
+    msg.header = DnsHeader {
+        query_response: true,
+        authoritative_answer: true,
+        question_count: 1,
+        answer_count: 1,
+        ..DnsHeader::new()
+    };
+    msg.answers.push(DnsResourceRecord::new(
+        Domain::new(name),
+        RecordType::A,
+        RecordClass::IN,
+        300,
+        vec![192, 0, 2, 1],
+    ));
+    msg.to_bytes()
+}
+
+/// Spec: RFC 1035 §4.1.1: AA marks answers from an authority for the name.
+/// Verifies:
+/// - A resolved answer has AA=0 even though the upstream authority set AA=1.
+/// - AA stays clear on the fresh answer and on later cache hits, including a
+///   query without EDNS that the UDP fastpath serves.
+#[tokio::test]
+async fn rfc1035_aa_bit_clear_on_resolved_answers() {
+    let name = "aa-upstream.test";
+    let srv = helpers::spawn_listener_with_resolver(
+        Arc::new(DnsStoreMemory::new()),
+        FakeResolver::instant(authoritative_upstream_answer(name)),
+    )
+    .await;
+
+    let mut edns_query = DnsMessage::query(1, name, RecordType::A);
+    edns_query.request_dnssec_records(1232);
+    let queries = [
+        (
+            "fresh",
+            DnsMessage::query(2, name, RecordType::A).to_bytes(),
+        ),
+        (
+            "cached no-EDNS",
+            DnsMessage::query(3, name, RecordType::A).to_bytes(),
+        ),
+        ("cached EDNS", edns_query.to_bytes()),
+    ];
+    for (label, query) in queries {
+        let raw = helpers::udp_query(srv.udp_addr, &query).await;
+        let msg = DnsMessage::from_bytes(&raw).unwrap();
+        assert_eq!(
+            msg.answers.len(),
+            1,
+            "{label}: expected the upstream answer"
+        );
+        assert!(
+            !msg.header.authoritative_answer,
+            "{label}: AA must be 0 on an answer this server resolved (RFC 1035 §4.1.1)"
+        );
+    }
+}
+
+/// Spec: RFC 1035 §4.1.1 (RD) and RFC 4035 §3.2 (CD): both are copied from the query.
+/// Verifies:
+/// - A query without EDNS served from the cached wire by the UDP fastpath
+///   carries this query's RD and CD, not those of the query that filled the cache.
+#[tokio::test]
+async fn rfc1035_rd_and_cd_bits_mirrored_on_fastpath_hit() {
+    let name = "rdcd-fastpath.test";
+    let srv = helpers::spawn_listener_with_resolver(
+        Arc::new(DnsStoreMemory::new()),
+        FakeResolver::instant(authoritative_upstream_answer(name)),
+    )
+    .await;
+
+    let fill = helpers::build_custom_query(1, name, RecordType::A, |h| {
+        h.recursion_desired = true;
+        h.checking_disabled = true;
+    });
+    helpers::udp_query(srv.udp_addr, &fill).await;
+
+    for (rd, cd) in [(false, false), (true, false), (false, true), (true, true)] {
+        let query = helpers::build_custom_query(2, name, RecordType::A, |h| {
+            h.recursion_desired = rd;
+            h.checking_disabled = cd;
+        });
+        let raw = helpers::udp_query(srv.udp_addr, &query).await;
+        let msg = DnsMessage::from_bytes(&raw).unwrap();
+        assert_eq!(msg.answers.len(), 1, "expected a cache hit");
+        assert_eq!(msg.header.recursion_desired, rd, "RD must mirror the query");
+        assert_eq!(msg.header.checking_disabled, cd, "CD must mirror the query");
+    }
 }
