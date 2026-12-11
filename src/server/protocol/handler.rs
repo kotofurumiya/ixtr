@@ -243,8 +243,12 @@ impl<R: Resolve> QueryHandler<R> {
             Ok(mut msg) => {
                 // OPT describes the upstream hop and is rebuilt per client in
                 // `serve_wire`. AD is cleared because only this server's own
-                // validation may set it (RFC 4035 §3.2.3, RFC 6840 §5.8).
+                // validation may set it (RFC 4035 §3.2.3, RFC 6840 §5.8). AA is
+                // cleared because this server is not an authority for data it
+                // resolved, however the authority that sent it marked it
+                // (RFC 1035 §4.1.1).
                 msg.strip_opt();
+                msg.header.authoritative_answer = false;
                 let mut wire = RawDnsWire::from(msg);
                 wire.clear_authentic_data();
                 HandleOutcome::Upstream(wire)

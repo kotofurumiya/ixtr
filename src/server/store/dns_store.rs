@@ -54,6 +54,10 @@ pub enum CacheUpdate {
 /// Implementors must be `Send + Sync` for sharing via `Arc` across server threads.
 pub trait DnsStore: Send + Sync + 'static {
     /// Unified cache lookup for a `(qname, qtype)` pair.
+    ///
+    /// Answers only from entries stored under `qtype` itself. A CNAME at `qname`
+    /// is not returned for other types: whether it answers them depends on
+    /// whether the caller is authoritative for the name.
     fn lookup(&self, qname: &str, qtype: RecordType) -> LookupResult;
 
     /// Returns `true` when the store holds at least one live entry for `qname`
