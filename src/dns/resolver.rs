@@ -4,6 +4,7 @@ pub mod fake;
 pub mod forwarding;
 pub mod inflight;
 pub mod iterative;
+pub(crate) mod ns_addr_cache;
 pub mod root_hints;
 pub(crate) mod transport;
 

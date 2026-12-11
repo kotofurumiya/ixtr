@@ -4,8 +4,9 @@
 //! (client → resolver with IterativeResolver → local auth server) so that the
 //! iterative traversal code path is exercised end-to-end.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::net::UdpSocket;
 
@@ -380,6 +381,82 @@ async fn cname_target_nxdomain() {
     );
 }
 
+/// Questions a [`spawn_scripted_server`] has received, as `(qname, qtype)` in
+/// arrival order.
+type ReceivedQuestions = Arc<Mutex<Vec<(String, RecordType)>>>;
+
+/// Spawns a UDP name server that answers each query with `respond(request)`,
+/// and returns its address and the questions it receives.
+async fn spawn_scripted_server(
+    respond: impl Fn(&DnsMessage) -> DnsMessage + Send + 'static,
+) -> (SocketAddr, ReceivedQuestions) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let received = ReceivedQuestions::default();
+    let log = Arc::clone(&received);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
+                return;
+            };
+            let Ok(request) = DnsMessage::from_bytes(&buf[..len]) else {
+                continue;
+            };
+            if let Some(q) = request.questions.first() {
+                log.lock()
+                    .unwrap()
+                    .push((q.name.to_string(), q.record_type));
+            }
+            let _ = socket.send_to(&respond(&request).to_bytes(), peer).await;
+        }
+    });
+    (addr, received)
+}
+
+/// Builds a response to `request` with the given rcode and sections.
+fn response(
+    request: &DnsMessage,
+    rcode: ResponseCode,
+    answers: Vec<DnsResourceRecord>,
+    authority: Vec<DnsResourceRecord>,
+) -> DnsMessage {
+    let mut header = DnsHeader::new();
+    header.id = request.header.id;
+    header.query_response = true;
+    header.response_code = rcode;
+    header.question_count = request.questions.len() as u16;
+    header.answer_count = answers.len() as u16;
+    header.authority_count = authority.len() as u16;
+    DnsMessage {
+        header,
+        questions: request.questions.clone(),
+        answers,
+        authority,
+        additional: vec![],
+    }
+}
+
+fn ns_record(zone: &str, ns_name: &str) -> DnsResourceRecord {
+    DnsResourceRecord::new(
+        Domain::new(zone),
+        RecordType::NS,
+        RecordClass::IN,
+        3600,
+        Domain::new(ns_name).to_qname_full(),
+    )
+}
+
+/// How many of the `received` questions asked for the `qtype` records of `qname`.
+fn times_asked(received: &ReceivedQuestions, qname: &str, qtype: RecordType) -> usize {
+    received
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, t)| name.trim_end_matches('.') == qname && *t == qtype)
+        .count()
+}
+
 /// A referral fan-out of glue-less NS names stays within the per-query upstream budget.
 ///
 /// The fake server answers every query, including the resolver's own NS address
@@ -393,47 +470,13 @@ async fn glueless_referral_fan_out_is_bounded() {
     // Mirrors the resolver's per-query exchange budget.
     const MAX_EXCHANGES_PER_QUERY: usize = 100;
 
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = socket.local_addr().unwrap();
-    let received = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&received);
-    tokio::spawn(async move {
-        let mut buf = [0u8; 4096];
-        loop {
-            let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
-                return;
-            };
-            counter.fetch_add(1, Ordering::SeqCst);
-            let Ok(request) = DnsMessage::from_bytes(&buf[..len]) else {
-                continue;
-            };
-            let authority: Vec<DnsResourceRecord> = (0..NS_PER_REFERRAL)
-                .map(|i| {
-                    DnsResourceRecord::new(
-                        Domain::new("victim.test"),
-                        RecordType::NS,
-                        RecordClass::IN,
-                        3600,
-                        Domain::new(format!("ns{i}.fanout{i}.example")).to_qname_full(),
-                    )
-                })
-                .collect();
-            let mut header = DnsHeader::new();
-            header.id = request.header.id;
-            header.query_response = true;
-            header.response_code = ResponseCode::NoError;
-            header.question_count = request.questions.len() as u16;
-            header.authority_count = authority.len() as u16;
-            let referral = DnsMessage {
-                header,
-                questions: request.questions,
-                answers: vec![],
-                authority,
-                additional: vec![],
-            };
-            let _ = socket.send_to(&referral.to_bytes(), peer).await;
-        }
-    });
+    let (addr, received) = spawn_scripted_server(|request| {
+        let authority = (0..NS_PER_REFERRAL)
+            .map(|i| ns_record("victim.test", &format!("ns{i}.fanout{i}.example")))
+            .collect();
+        response(request, ResponseCode::NoError, vec![], authority)
+    })
+    .await;
 
     let resolver = IterativeResolver::new(1).with_root_hints(vec![addr]);
     let query = DnsMessage::query(0x0001, "www.victim.test", RecordType::A).to_bytes();
@@ -443,9 +486,79 @@ async fn glueless_referral_fan_out_is_bounded() {
         result.is_err(),
         "an endless referral chain must not resolve"
     );
-    let sent = received.load(Ordering::SeqCst);
+    let sent = received.lock().unwrap().len();
     assert!(
         sent <= MAX_EXCHANGES_PER_QUERY,
         "one client query sent {sent} upstream queries, above the budget of {MAX_EXCHANGES_PER_QUERY}"
+    );
+}
+
+/// The address of a glue-less NS name is resolved once and reused by later
+/// client queries whose referrals name the same NS.
+///
+/// The NS name resolves to a TEST-NET address that never answers, so each
+/// client query fails after the NS address is known; the point is how often
+/// the NS name itself is looked up.
+#[tokio::test]
+async fn glueless_ns_address_is_reused_across_queries() {
+    let (addr, received) = spawn_scripted_server(|request| {
+        let qname = request.questions[0].name.to_string();
+        if qname.trim_end_matches('.') == "ns.elsewhere.test" {
+            let answer = DnsResourceRecord::new(
+                Domain::new("ns.elsewhere.test"),
+                RecordType::A,
+                RecordClass::IN,
+                300,
+                vec![192, 0, 2, 1],
+            );
+            response(request, ResponseCode::NoError, vec![answer], vec![])
+        } else {
+            let referral = vec![ns_record("target.test", "ns.elsewhere.test")];
+            response(request, ResponseCode::NoError, vec![], referral)
+        }
+    })
+    .await;
+
+    let resolver = IterativeResolver::new(1)
+        .with_root_hints(vec![addr])
+        .with_upstream_timeout(Duration::from_millis(50));
+    for (id, qname) in [(1, "a.target.test"), (2, "b.target.test")] {
+        let query = DnsMessage::query(id, qname, RecordType::A).to_bytes();
+        let _ = resolver.forward(&query).await;
+    }
+
+    assert_eq!(
+        times_asked(&received, "ns.elsewhere.test", RecordType::A),
+        1,
+        "the second referral to ns.elsewhere.test must reuse the cached address"
+    );
+}
+
+/// A glue-less NS name that failed to resolve is not looked up again by the
+/// next client query while the failure is remembered (RFC 9520 §3.2).
+#[tokio::test]
+async fn glueless_ns_failure_is_remembered_across_queries() {
+    let (addr, received) = spawn_scripted_server(|request| {
+        let qname = request.questions[0].name.to_string();
+        if qname.trim_end_matches('.') == "ns.missing.test" {
+            response(request, ResponseCode::NameError, vec![], vec![])
+        } else {
+            let referral = vec![ns_record("target.test", "ns.missing.test")];
+            response(request, ResponseCode::NoError, vec![], referral)
+        }
+    })
+    .await;
+
+    let resolver = IterativeResolver::new(1).with_root_hints(vec![addr]);
+    for (id, qname) in [(1, "a.target.test"), (2, "b.target.test")] {
+        let query = DnsMessage::query(id, qname, RecordType::A).to_bytes();
+        let result = resolver.forward(&query).await;
+        assert!(result.is_err(), "{qname} has no reachable name server");
+    }
+
+    assert_eq!(
+        times_asked(&received, "ns.missing.test", RecordType::A),
+        1,
+        "the failed NS name must not be looked up again while its failure is remembered"
     );
 }

@@ -11,7 +11,8 @@ use crate::dns::dns_message::{
 };
 
 use super::Resolve;
-use super::inflight::{CoalesceKey, CoalesceRole, InflightTracker};
+use super::inflight::{CoalesceKey, CoalesceRole, DEFAULT_FAILURE_BACKOFF, InflightTracker};
+use super::ns_addr_cache::{NsAddrCache, NsAddrLookup};
 use super::root_hints::{RootHintStore, store_with_addrs};
 use super::transport::DnsTransport;
 use crate::utils::backoff::ExponentialBackoff;
@@ -88,8 +89,9 @@ impl QueryBudget {
         }
     }
 
-    fn exchanges_exhausted(&self) -> bool {
-        self.exchanges_left == 0
+    /// Whether either part of the budget has run out.
+    fn exhausted(&self) -> bool {
+        self.exchanges_left == 0 || self.ns_lookups_left == 0
     }
 }
 
@@ -110,6 +112,7 @@ pub struct IterativeResolver {
     roots: Arc<RootHintStore>,
     transport: DnsTransport,
     inflight: Arc<InflightTracker>,
+    ns_addr_cache: NsAddrCache,
     max_hops: u8,
     /// Pins specific NS names to fixed addresses.
     ///
@@ -128,6 +131,7 @@ impl IterativeResolver {
             roots: Arc::new(RootHintStore::new()),
             transport: DnsTransport::new(pool_size_per_thread),
             inflight: Arc::new(InflightTracker::default()),
+            ns_addr_cache: NsAddrCache::new(DEFAULT_FAILURE_BACKOFF),
             max_hops: DEFAULT_MAX_HOPS,
             ns_addrs: HashMap::new(),
         }
@@ -147,12 +151,15 @@ impl IterativeResolver {
         self
     }
 
-    /// Sets the schedule for how long a query whose resolution failed is answered with
-    /// SERVFAIL without being resolved again (RFC 9520 §3.2). The delay
-    /// grows with each consecutive failure of the same query.
+    /// Sets the schedule for how long a failed resolution is not attempted again
+    /// (RFC 9520 §3.2). It applies to client queries, which are answered with
+    /// SERVFAIL meanwhile, and to the addresses of glue-less NS names, which are
+    /// skipped meanwhile. The delay grows with each consecutive failure of the
+    /// same query or name.
     pub fn with_failure_backoff(self, failure_backoff: ExponentialBackoff) -> Self {
         Self {
             inflight: Arc::new(InflightTracker::new(failure_backoff)),
+            ns_addr_cache: NsAddrCache::new(failure_backoff),
             ..self
         }
     }
@@ -341,7 +348,7 @@ impl IterativeResolver {
                     if next.is_empty() {
                         // NS address lookups swallow their errors, so report an exhausted
                         // budget here rather than as a missing name server.
-                        return Err(if budget.exchanges_exhausted() {
+                        return Err(if budget.exhausted() {
                             IterativeResolverError::BudgetExhausted
                         } else {
                             IterativeResolverError::NoNameservers
@@ -395,63 +402,103 @@ impl IterativeResolver {
         self.resolve_ns_addrs(ns_name, hops_left - 1, budget).await
     }
 
-    /// Resolves A/AAAA addresses for a name server name via iterative resolution.
+    /// Returns the addresses of a name server name, from the NS address cache or
+    /// by resolving the name iteratively.
     ///
-    /// Returns the collected addresses as `SocketAddr` with port 53.
-    /// Errors are silently swallowed so that one failing NS never blocks others.
-    /// Returns nothing once `budget` has no NS address lookups left.
+    /// Addresses carry port 53. Returns nothing when the name cannot be resolved,
+    /// failed recently, or `budget` has no NS address lookups left. Errors are
+    /// swallowed so that one failing NS never blocks others.
     async fn resolve_ns_addrs(
         &self,
         ns_name: &str,
         hops: u8,
         budget: &mut QueryBudget,
     ) -> Vec<SocketAddr> {
+        match self.ns_addr_cache.lookup(ns_name) {
+            NsAddrLookup::Addrs(addrs) => return addrs,
+            NsAddrLookup::RecentlyFailed => return Vec::new(),
+            NsAddrLookup::Unknown => {}
+        }
         if hops == 0 || !budget.spend_ns_lookup() {
             return Vec::new();
         }
-        let Some(a_query) = build_iterative_query(ns_name, RecordType::A) else {
-            return Vec::new();
-        };
-        let Ok(raw) = self
-            .resolve_from_wire(ns_name, RecordType::A, &a_query, hops, budget)
-            .await
-        else {
-            return Vec::new();
-        };
-        let Ok(msg) = DnsMessage::from_bytes(&raw) else {
-            return Vec::new();
-        };
-
-        let mut addrs: Vec<SocketAddr> = msg
-            .answers
-            .iter()
-            .filter(|rr| rr.record_type == RecordType::A && rr.rdata.len() == 4)
-            .map(|rr| {
-                let ip = Ipv4Addr::new(rr.rdata[0], rr.rdata[1], rr.rdata[2], rr.rdata[3]);
-                SocketAddr::new(IpAddr::V4(ip), 53)
-            })
-            .collect();
-
-        // Also try AAAA if we got no A records.
-        if addrs.is_empty()
-            && let Some(aaaa_query) = build_iterative_query(ns_name, RecordType::AAAA)
-            && let Ok(raw6) = self
-                .resolve_from_wire(ns_name, RecordType::AAAA, &aaaa_query, hops, budget)
-                .await
-            && let Ok(msg6) = DnsMessage::from_bytes(&raw6)
-        {
-            addrs.extend(
-                msg6.answers
-                    .iter()
-                    .filter(|rr| rr.record_type == RecordType::AAAA && rr.rdata.len() == 16)
-                    .map(|rr| {
-                        let octets: [u8; 16] = rr.rdata[..16].try_into().unwrap();
-                        SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), 53)
-                    }),
-            );
+        match self.look_up_ns_addrs(ns_name, hops, budget).await {
+            Ok((addrs, ttl)) if !addrs.is_empty() => {
+                self.ns_addr_cache
+                    .store_resolved(ns_name, addrs.clone(), ttl);
+                addrs
+            }
+            // These limits belong to the client query that triggered the lookup
+            // and say nothing about the name server, so the name is not marked as
+            // failed for other queries.
+            Err(
+                IterativeResolverError::BudgetExhausted | IterativeResolverError::MaxHopsExceeded,
+            ) => Vec::new(),
+            _ => {
+                self.ns_addr_cache.store_failure(ns_name);
+                Vec::new()
+            }
         }
+    }
 
-        addrs
+    /// Resolves the A records of `ns_name`, falling back to AAAA when there are none.
+    ///
+    /// Returns the addresses with port 53 and the smallest TTL among their records.
+    async fn look_up_ns_addrs(
+        &self,
+        ns_name: &str,
+        hops: u8,
+        budget: &mut QueryBudget,
+    ) -> Result<(Vec<SocketAddr>, Duration), IterativeResolverError> {
+        let v4 = self
+            .look_up_ns_records(ns_name, RecordType::A, hops, budget)
+            .await?;
+        if !v4.0.is_empty() {
+            return Ok(v4);
+        }
+        self.look_up_ns_records(ns_name, RecordType::AAAA, hops, budget)
+            .await
+    }
+
+    /// Resolves the `qtype` (A or AAAA) records of `ns_name`.
+    ///
+    /// Returns the addresses with port 53 and the smallest TTL among their records.
+    async fn look_up_ns_records(
+        &self,
+        ns_name: &str,
+        qtype: RecordType,
+        hops: u8,
+        budget: &mut QueryBudget,
+    ) -> Result<(Vec<SocketAddr>, Duration), IterativeResolverError> {
+        let query =
+            build_iterative_query(ns_name, qtype).ok_or(IterativeResolverError::NoNameservers)?;
+        let raw = self
+            .resolve_from_wire(ns_name, qtype, &query, hops, budget)
+            .await?;
+        let msg =
+            DnsMessage::from_bytes(&raw).map_err(|_| IterativeResolverError::NoNameservers)?;
+
+        let mut addrs = Vec::new();
+        let mut ttl = u32::MAX;
+        for rr in msg.answers.iter().filter(|rr| rr.record_type == qtype) {
+            let ip = match (qtype, rr.rdata.len()) {
+                (RecordType::A, 4) => IpAddr::V4(Ipv4Addr::new(
+                    rr.rdata[0],
+                    rr.rdata[1],
+                    rr.rdata[2],
+                    rr.rdata[3],
+                )),
+                (RecordType::AAAA, 16) => {
+                    let octets: [u8; 16] = rr.rdata[..16].try_into().unwrap();
+                    IpAddr::V6(Ipv6Addr::from(octets))
+                }
+                _ => continue,
+            };
+            addrs.push(SocketAddr::new(ip, 53));
+            ttl = ttl.min(rr.ttl);
+        }
+        let ttl = if addrs.is_empty() { 0 } else { ttl };
+        Ok((addrs, Duration::from_secs(u64::from(ttl))))
     }
 
     /// Runs `resolve_iteratively` from root for a given query wire message.
