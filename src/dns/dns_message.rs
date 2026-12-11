@@ -253,64 +253,45 @@ impl DnsMessage {
             })
     }
 
+    /// Extracts NS names from the answer section, handling wire compression.
+    ///
+    /// A priming response (RFC 9609) carries the root NS RRset here, unlike a
+    /// referral, which carries it in the authority section.
+    pub fn answer_ns_names(&self, raw: &[u8]) -> Vec<String> {
+        let Some(offset) = self.answer_section_offset(raw) else {
+            return Vec::new();
+        };
+        ns_names_in_section(raw, offset, self.answers.len())
+    }
+
     /// Extracts NS names from the authority section, handling wire compression.
     ///
     /// The raw bytes are required for decompression context because pre-parsed
     /// `rr.rdata` fields do not retain compression pointer targets.
     pub fn authority_ns_names(&self, raw: &[u8]) -> Vec<String> {
-        let Some(auth_offset) = self.authority_section_offset(raw) else {
+        let Some(offset) = self.authority_section_offset(raw) else {
             return Vec::new();
         };
-
-        let mut names = Vec::new();
-        let mut pos = auth_offset;
-
-        for _ in 0..self.authority.len() {
-            let (_, name_size) = match domain::parse_domain_from_message(raw, pos) {
-                Ok(v) => v,
-                Err(_) => break,
-            };
-            pos += name_size;
-
-            if pos + 10 > raw.len() {
-                break;
-            }
-            let rtype = u16::from_be_bytes([raw[pos], raw[pos + 1]]);
-            let rdlength = u16::from_be_bytes([raw[pos + 8], raw[pos + 9]]) as usize;
-            pos += 10;
-
-            let rdata_start = pos;
-            pos += rdlength;
-
-            // Only parse NS RDATA (type 2).
-            if rtype != 2 {
-                continue;
-            }
-
-            // NS RDATA is a domain name; parse it with compression support.
-            if let Ok((ns_name, _)) = domain::parse_domain_from_message(raw, rdata_start)
-                && !ns_name.is_empty()
-            {
-                names.push(ns_name.to_lowercase());
-            }
-        }
-
-        names
+        ns_names_in_section(raw, offset, self.authority.len())
     }
 
-    /// Returns the byte offset where the authority section begins in `raw`.
-    fn authority_section_offset(&self, raw: &[u8]) -> Option<usize> {
+    /// Returns the byte offset where the answer section begins in `raw`.
+    fn answer_section_offset(&self, raw: &[u8]) -> Option<usize> {
         if raw.len() < 12 {
             return None;
         }
         // Header is always 12 bytes.
         let mut pos = 12usize;
-
-        // Skip question section.
         for _ in 0..self.questions.len() {
             let (_, qname_size) = domain::parse_domain_from_message(raw, pos).ok()?;
             pos += qname_size + 4; // QTYPE(2) + QCLASS(2)
         }
+        Some(pos)
+    }
+
+    /// Returns the byte offset where the authority section begins in `raw`.
+    fn authority_section_offset(&self, raw: &[u8]) -> Option<usize> {
+        let mut pos = self.answer_section_offset(raw)?;
 
         // Skip answer section by re-parsing each record to advance correctly.
         // The stored rr.size reflects actual wire bytes consumed including compressed names,
@@ -493,6 +474,46 @@ fn normalize_section_ttls(records: &mut [DnsResourceRecord]) {
             .unwrap();
         records[i].ttl = min_ttl;
     }
+}
+
+/// Returns the target names of the NS records among the `count` records that
+/// start at byte `offset` of `raw`, lowercased.
+///
+/// NS RDATA may use compression pointers into the rest of the message, so the
+/// names are decoded from the raw bytes rather than from parsed records.
+fn ns_names_in_section(raw: &[u8], offset: usize, count: usize) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut pos = offset;
+
+    for _ in 0..count {
+        let (_, name_size) = match domain::parse_domain_from_message(raw, pos) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        pos += name_size;
+
+        if pos + 10 > raw.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([raw[pos], raw[pos + 1]]);
+        let rdlength = u16::from_be_bytes([raw[pos + 8], raw[pos + 9]]) as usize;
+        pos += 10;
+
+        let rdata_start = pos;
+        pos += rdlength;
+
+        if rtype != RecordType::NS.to_u16() {
+            continue;
+        }
+
+        if let Ok((ns_name, _)) = domain::parse_domain_from_message(raw, rdata_start)
+            && !ns_name.is_empty()
+        {
+            names.push(ns_name.to_lowercase());
+        }
+    }
+
+    names
 }
 
 #[cfg(test)]
