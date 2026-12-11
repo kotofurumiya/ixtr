@@ -13,6 +13,7 @@ pub(crate) use forwarding::parse_upstream_addr;
 pub use forwarding::{ForwardingResolver, ForwardingResolverError};
 pub use iterative::IterativeResolver;
 pub use root_hints::{RootHintError, RootHintStore, store_with_addrs};
+pub use transport::DnsTransport;
 
 /// Owned result type returned by resolver implementations.
 pub type ResolveResult = Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>;

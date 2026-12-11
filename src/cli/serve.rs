@@ -8,7 +8,7 @@ use crate::apiserver::api_server::{ApiServer, ApiServerOpts};
 use crate::config::server_config::{IxtrServerConfig, ResolverMode};
 use crate::dns::dnssec::trust_anchor::root_trust_anchors;
 use crate::dns::dnssec::{DnssecValidator, StandardDnssecValidator};
-use crate::dns::resolver::{IterativeResolver, Resolver, RootHintStore};
+use crate::dns::resolver::{DnsTransport, IterativeResolver, Resolver, RootHintStore};
 use crate::server::context::AppContext;
 use crate::server::dns_metrics::{
     self, DNS_CACHE_ENTRIES, DNS_CACHE_INSERT_REJECTED, DNS_RECORD_COUNT, DNS_ZONE_COUNT,
@@ -117,14 +117,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         metrics_handle.publish_now().await;
     });
 
-    // Load root hints and build the iterative resolver if needed.
-    let iterative_resolver: Option<Arc<Resolver>> = if config.resolver.mode
-        == ResolverMode::Iterative
-    {
-        let path = config.resolver.root_hints_path.as_deref().unwrap(); // validated above
-        let pool = config.resolver.socket_pool_per_thread;
-        let logger_ref = Arc::clone(&dns_logger);
-        let store = rt.block_on(async {
+    // Load root hints and build the iterative resolver if needed. The hint
+    // store is kept apart so it can be primed once the shutdown signal exists.
+    let (iterative_resolver, root_hints): (Option<Arc<Resolver>>, Option<Arc<RootHintStore>>) =
+        if config.resolver.mode == ResolverMode::Iterative {
+            let path = config.resolver.root_hints_path.as_deref().unwrap(); // validated above
+            let pool = config.resolver.socket_pool_per_thread;
+            let logger_ref = Arc::clone(&dns_logger);
+            let store = rt.block_on(async {
                 let store = Arc::new(RootHintStore::new());
                 if let Err(e) = store.load(path).await {
                     logger_ref.log(
@@ -138,15 +138,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 store
             });
-        Some(Arc::new(Resolver::Iterative(
-            IterativeResolver::new(pool)
-                .with_roots(store)
-                .with_upstream_timeout(config.resolver.upstream_timeout())
-                .with_failure_backoff(config.resolver.failure_backoff()),
-        )))
-    } else {
-        None
-    };
+            let resolver = Arc::new(Resolver::Iterative(
+                IterativeResolver::new(pool)
+                    .with_roots(Arc::clone(&store))
+                    .with_upstream_timeout(config.resolver.upstream_timeout())
+                    .with_failure_backoff(config.resolver.failure_backoff()),
+            ));
+            (Some(resolver), Some(store))
+        } else {
+            (None, None)
+        };
 
     // IxtrServerOpts::new builds a forwarding resolver if configured, or None otherwise.
     // For iterative mode it returns None (see ResolverConfig::build), so we inject the
@@ -192,6 +193,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             .cleanup_loop(Duration::from_secs(60), rx_cleanup)
             .await;
     });
+
+    // Keep the iterative resolver's root servers current (RFC 9609 priming).
+    // Resolution starts from the loaded hints while the first priming runs.
+    if let Some(store) = root_hints {
+        let transport = DnsTransport::new(config.resolver.socket_pool_per_thread)
+            .with_timeout(config.resolver.upstream_timeout());
+        let logger = Arc::clone(&dns_logger);
+        let rx_priming = shutdown_rx.clone();
+        rt.spawn(async move {
+            store.keep_primed(transport, logger, rx_priming).await;
+        });
+    }
 
     // Spawn all DNS workers via the unified serve entrypoint.
     let dns = rt.spawn(server.serve(shutdown_rx.clone()));

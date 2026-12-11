@@ -33,7 +33,7 @@ thread_local! {
 /// per OS thread, so that socket acquisition never contends across threads.
 /// TCP connections are short-lived (one per query) and bypass the pool.
 #[derive(Clone, Copy)]
-pub(crate) struct DnsTransport {
+pub struct DnsTransport {
     pub(crate) pool_size_per_thread: usize,
     /// How long one exchange waits for each upstream reply, and for each step
     /// of a TCP exchange.
@@ -46,6 +46,11 @@ impl DnsTransport {
             pool_size_per_thread,
             timeout: DEFAULT_UPSTREAM_TIMEOUT,
         }
+    }
+
+    /// Sets how long one exchange waits for each upstream reply.
+    pub fn with_timeout(self, timeout: Duration) -> Self {
+        Self { timeout, ..self }
     }
 
     /// Sends `request` to `target` and returns the DNS response wire bytes.
