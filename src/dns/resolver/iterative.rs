@@ -491,9 +491,11 @@ impl IterativeResolver {
         }
     }
 
-    /// Resolves the A records of `ns_name`, falling back to AAAA when there are none.
+    /// Resolves both the A and the AAAA records of `ns_name`.
     ///
-    /// Returns the addresses with port 53 and the smallest TTL among their records.
+    /// Returns the IPv4 addresses before the IPv6 ones, all with port 53, and the
+    /// smallest TTL among their records. A name server stays usable when one of
+    /// the two lookups fails, so an error is returned only when both fail.
     async fn look_up_ns_addrs(
         &self,
         ns_name: &str,
@@ -502,12 +504,42 @@ impl IterativeResolver {
     ) -> Result<(Vec<SocketAddr>, Duration), IterativeResolverError> {
         let v4 = self
             .look_up_ns_records(ns_name, RecordType::A, hops, budget)
-            .await?;
-        if !v4.0.is_empty() {
-            return Ok(v4);
+            .await;
+        // A limit hit while resolving A leaves nothing to resolve AAAA with.
+        if let Err(
+            IterativeResolverError::BudgetExhausted | IterativeResolverError::MaxHopsExceeded,
+        ) = v4
+        {
+            return v4;
         }
-        self.look_up_ns_records(ns_name, RecordType::AAAA, hops, budget)
-            .await
+        let v6 = self
+            .look_up_ns_records(ns_name, RecordType::AAAA, hops, budget)
+            .await;
+        match (v4, v6) {
+            (Ok((mut addrs, v4_ttl)), Ok((v6_addrs, v6_ttl))) => {
+                let ttl = match (addrs.is_empty(), v6_addrs.is_empty()) {
+                    (false, false) => v4_ttl.min(v6_ttl),
+                    (false, true) => v4_ttl,
+                    (true, _) => v6_ttl,
+                };
+                addrs.extend(v6_addrs);
+                Ok((addrs, ttl))
+            }
+            // An empty result says less than the other lookup's error, which may
+            // be a limit the caller must not record as a failure of the name.
+            (Ok(found), Err(e)) | (Err(e), Ok(found)) if found.0.is_empty() => Err(e),
+            (Ok(found), Err(_)) | (Err(_), Ok(found)) => Ok(found),
+            // Report a limit hit by the AAAA lookup, since the caller treats
+            // limits differently from failures of the name itself.
+            (
+                Err(_),
+                Err(
+                    e @ (IterativeResolverError::BudgetExhausted
+                    | IterativeResolverError::MaxHopsExceeded),
+                ),
+            )
+            | (Err(e), Err(_)) => Err(e),
+        }
     }
 
     /// Resolves the `qtype` (A or AAAA) records of `ns_name`.
