@@ -8,6 +8,7 @@
 //! - `nodata`        -- NODATA (RCODE=0, empty answer) propagation and caching
 //! - `multi_hop`     -- NS delegation chains and referral loop detection
 //! - `record_types`  -- MX, TXT, NS resolution
+//! - `dnssec`        -- validation of answers assembled from several zones
 
 #[path = "iterative/resolution.rs"]
 mod resolution;
@@ -20,3 +21,6 @@ mod multi_hop;
 
 #[path = "iterative/record_types.rs"]
 mod record_types;
+
+#[path = "iterative/dnssec.rs"]
+mod dnssec;
