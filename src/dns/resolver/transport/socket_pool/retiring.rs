@@ -35,7 +35,7 @@ pub struct RetiringPoolConfig {
 impl Default for RetiringPoolConfig {
     fn default() -> Self {
         Self {
-            min_idle: 1024,
+            min_idle: 8192,
             retire_probability: 0.1,
             max_age: Duration::from_secs(10),
         }
