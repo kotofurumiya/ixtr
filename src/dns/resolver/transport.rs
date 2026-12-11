@@ -11,8 +11,7 @@ use crate::dns::dns_message::wire::{RawDnsWire, ReplyMatch};
 
 mod socket_pool;
 
-use socket_pool::SocketPool;
-pub use socket_pool::SocketPoolConfig;
+pub use socket_pool::{FreshSockets, RetiringPool, RetiringPoolConfig, SocketPool, UpstreamSocket};
 
 /// Time to wait for an upstream reply when no other timeout is configured.
 pub(crate) const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
@@ -23,22 +22,22 @@ const MAX_BUF_SIZE: usize = 65535;
 
 /// Low-level DNS wire transport: UDP with TCP fallback.
 ///
-/// UDP queries leave from sockets drawn at random from a pool of open ones,
-/// so an off-path attacker has to guess the source port along with the
-/// transaction ID to forge a reply (RFC 5452 §9.2). Clones share the pool.
+/// UDP queries leave from sockets lent by a [`SocketPool`], which decides how
+/// hard the source port is to predict (RFC 5452 §9.2). The default is a
+/// [`RetiringPool`]. Clones share the pool.
 #[derive(Clone)]
 pub struct DnsTransport {
     /// How long one exchange waits for each upstream reply, and for each step
     /// of a TCP exchange.
     pub(crate) timeout: Duration,
-    sockets: Arc<SocketPool>,
+    sockets: Arc<dyn SocketPool>,
 }
 
 impl Default for DnsTransport {
     fn default() -> Self {
         Self {
             timeout: DEFAULT_UPSTREAM_TIMEOUT,
-            sockets: Arc::new(SocketPool::new(SocketPoolConfig::default())),
+            sockets: Arc::new(RetiringPool::new(RetiringPoolConfig::default())),
         }
     }
 }
@@ -49,10 +48,10 @@ impl DnsTransport {
         Self { timeout, ..self }
     }
 
-    /// Replaces the socket pool with an empty one tuned by `config`.
-    pub fn with_socket_pool(self, config: SocketPoolConfig) -> Self {
+    /// Sends UDP queries from sockets lent by `pool`.
+    pub fn with_socket_pool(self, pool: impl SocketPool + 'static) -> Self {
         Self {
-            sockets: Arc::new(SocketPool::new(config)),
+            sockets: Arc::new(pool),
             ..self
         }
     }
@@ -81,8 +80,8 @@ impl DnsTransport {
         let mut fwd_req = request.to_vec();
         fwd_req[0..2].copy_from_slice(&fwd_txid);
 
-        let pooled = self.sockets.take(target).await?;
-        let sock = &pooled.sock;
+        let socket = self.sockets.take(target)?;
+        let sock = &socket.sock;
 
         sock.send(&fwd_req).await?;
         let buf = Self::recv_reply(sock, INITIAL_BUF_SIZE, &fwd_req, self.timeout).await?;
@@ -94,7 +93,7 @@ impl DnsTransport {
         } else {
             buf
         };
-        self.sockets.give_back(pooled, target);
+        self.sockets.give_back(socket, target);
 
         let mut wire = RawDnsWire::from(buf);
         wire.verify_reply_and_restore_transaction_id(&fwd_req, &orig_txid)?;

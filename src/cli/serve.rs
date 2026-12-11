@@ -9,7 +9,7 @@ use crate::config::server_config::{IxtrServerConfig, ResolverMode};
 use crate::dns::dnssec::trust_anchor::root_trust_anchors;
 use crate::dns::dnssec::{DnssecValidator, StandardDnssecValidator};
 use crate::dns::resolver::{
-    DnsTransport, IterativeResolver, Resolver, RootHintStore, SocketPoolConfig,
+    DnsTransport, IterativeResolver, Resolver, RetiringPoolConfig, RootHintStore,
 };
 use crate::server::context::AppContext;
 use crate::server::dns_metrics::{
@@ -48,12 +48,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // A UDP query in flight may hold an upstream socket, a TCP connection
-    // may hold one more besides its own, and the upstream socket pool keeps
-    // sockets open while idle. The margin covers listeners, log output and
+    // may hold one more besides its own, and the upstream socket pool of the
+    // resolver keeps sockets open while idle. The margin covers listeners, log output and
     // the API server.
     let open_files_needed = config.udp.concurrent_max
         + config.tcp.max_connections * 2
-        + SocketPoolConfig::default().max_idle()
+        + RetiringPoolConfig::default().max_idle()
         + 64;
     match fd_limit::raise_open_files_limit() {
         Ok(Some(limit)) if limit < open_files_needed as u64 => {
