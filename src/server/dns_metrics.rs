@@ -271,30 +271,24 @@ pub static DNS_RECORD_COUNT: MetricDescriptor = MetricDescriptor {
     description: "Records currently loaded across all zones in the zone registry.",
 };
 
-/// Entries currently held in the resolver cache (positive, NXDOMAIN, and
-/// NODATA combined).
+/// Names currently held in the resolver cache.
 ///
 /// An observable gauge read from the cache store at each publish tick,
 /// mirroring `dns.zone.count`: entry count is state, not an event.
 pub static DNS_CACHE_ENTRIES: MetricDescriptor = MetricDescriptor {
     name: "dns.cache.entries",
     unit: "1",
-    description: "Entries currently held in the resolver cache.",
+    description: "Names currently held in the resolver cache.",
 };
 
-/// Cache insert attempts rejected because the cache was at its configured
-/// entry limit.
+/// Names evicted from the resolver cache to stay within its byte budget.
 ///
-/// The resolver cache has no LRU-style eviction of existing entries: at
-/// capacity, a new key is silently dropped rather than displacing an
-/// existing one (updates to an already-present key always succeed
-/// regardless of capacity). A rising rate here means `max_entries` is too
-/// small for the working set, visible as silent cache misses that would
-/// otherwise look like ordinary cold-cache traffic.
-pub static DNS_CACHE_INSERT_REJECTED: MetricDescriptor = MetricDescriptor {
-    name: "dns.cache.insert_rejected",
+/// A steady rate here means the working set is larger than the cache, so
+/// some answers are fetched again before their TTL runs out.
+pub static DNS_CACHE_EVICTIONS: MetricDescriptor = MetricDescriptor {
+    name: "dns.cache.evictions",
     unit: "1",
-    description: "Cache insert attempts rejected because the cache was at its entry limit.",
+    description: "Names evicted from the resolver cache to stay within its byte budget.",
 };
 
 /// Seeds every counter and histogram series this module can produce at
@@ -306,7 +300,7 @@ pub static DNS_CACHE_INSERT_REJECTED: MetricDescriptor = MetricDescriptor {
 /// actually produce (e.g. `Transport::Quic` and `ResponseCode::Unknown`
 /// are omitted: no listener emits the former, and the latter has no fixed
 /// identity to seed). `dns.zone.count`/`dns.record.count`/`dns.cache.entries`/
-/// `dns.cache.insert_rejected` are excluded: they are observable gauges
+/// `dns.cache.evictions` are excluded: they are observable gauges
 /// and counters, registered separately via
 /// [`MetricsHandle::register_observable_gauge`] /
 /// [`MetricsHandle::register_observable_counter`], and already read a live

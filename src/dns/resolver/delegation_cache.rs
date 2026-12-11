@@ -7,20 +7,25 @@
 //! no address for. Glue therefore stays scoped to the zone whose referral
 //! carried it, as it is during a single walk.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::utils::container::{ClockCache, Weighted};
 use crate::utils::time::{Clock, RealClock};
 
 /// Longest time a delegation is reused, whatever TTL its NS records carry.
 /// Matches the default of Unbound's `cache-max-ttl`.
 const MAX_DELEGATION_TTL: Duration = Duration::from_secs(86_400);
 
-/// Most zones remembered at once. Bounds the memory a stream of distinct
-/// delegations can make the cache hold.
-const MAX_ENTRIES: usize = 100_000;
+/// Approximate bytes of delegations held at once. Bounds the memory a
+/// stream of distinct delegations can make the cache hold; the zones read
+/// least recently are evicted beyond it.
+const MAX_BYTES: usize = 128 * 1024 * 1024;
+
+/// Bytes charged per entry on top of its names and addresses: the map slot,
+/// the key and the vectors' headers.
+const ENTRY_OVERHEAD_BYTES: usize = 160;
 
 /// The name servers of one zone cut, as a referral listed them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,9 +43,17 @@ struct Entry {
     until: Instant,
 }
 
+impl Weighted for Entry {
+    fn weight(&self) -> usize {
+        let d = &self.delegation;
+        let names: usize = d.unresolved.iter().map(String::len).sum();
+        2 * d.zone.len() + d.addrs.len() * size_of::<SocketAddr>() + names + ENTRY_OVERHEAD_BYTES
+    }
+}
+
 /// Zone cuts learned from referrals during iteration, keyed by zone name.
 pub(crate) struct DelegationCache<C: Clock = RealClock> {
-    entries: Mutex<HashMap<String, Entry>>,
+    entries: ClockCache<String, Entry>,
     clock: Arc<C>,
 }
 
@@ -54,7 +67,7 @@ impl<C: Clock> DelegationCache<C> {
     /// Creates an empty cache that reads the time from `clock`.
     pub(crate) fn with_clock(clock: Arc<C>) -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            entries: ClockCache::new(MAX_BYTES),
             clock,
         }
     }
@@ -65,13 +78,13 @@ impl<C: Clock> DelegationCache<C> {
     pub(crate) fn closest(&self, qname: &str) -> Option<CachedDelegation> {
         let name = normalize(qname);
         let now = self.clock.now_monotonic();
-        let entries = self.entries.lock().unwrap();
         let mut candidate = name.as_str();
         while !candidate.is_empty() {
-            if let Some(entry) = entries.get(candidate)
-                && now < entry.until
-            {
-                return Some(entry.delegation.clone());
+            let live = self.entries.get(candidate, |entry| {
+                (now < entry.until).then(|| entry.delegation.clone())
+            });
+            if live.is_some() {
+                return live;
             }
             candidate = candidate.split_once('.').map_or("", |(_, parent)| parent);
         }
@@ -92,25 +105,19 @@ impl<C: Clock> DelegationCache<C> {
             return;
         }
         let now = self.clock.now_monotonic();
-        let mut entries = self.entries.lock().unwrap();
-        if entries.len() >= MAX_ENTRIES && !entries.contains_key(&zone) {
-            entries.retain(|_, e| e.until > now);
-            if entries.len() >= MAX_ENTRIES {
-                return;
-            }
-        }
         let until = now + ttl.min(MAX_DELEGATION_TTL);
         let delegation = CachedDelegation {
             zone: zone.clone(),
             addrs,
             unresolved,
         };
-        entries.insert(zone, Entry { delegation, until });
+        self.entries
+            .update(zone, |slot| *slot = Some(Entry { delegation, until }));
     }
 
     /// Forgets the delegation of `zone`, for when none of its servers answers.
     pub(crate) fn evict(&self, zone: &str) {
-        self.entries.lock().unwrap().remove(&normalize(zone));
+        self.entries.update(normalize(zone), |slot| *slot = None);
     }
 }
 

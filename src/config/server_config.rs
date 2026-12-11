@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dns::resolver::{ForwardingResolver, Resolver, parse_upstream_addr};
+use crate::dns::resolver::{
+    DnsTransport, ForwardingResolver, Resolver, RetiringPool, RetiringPoolConfig,
+    parse_upstream_addr,
+};
 use crate::utils::backoff::ExponentialBackoff;
 use crate::utils::logger::{LogLevel, LogRecord, Logger};
 
@@ -96,14 +99,12 @@ pub struct UdpConfig {
     pub bind_host: String,
     /// Bind port for the UDP listener.
     pub bind_port: u16,
-    /// Total worker threads for DNS listeners.
+    /// UDP serving threads, one socket each, and runtime worker threads for
+    /// TCP and the other listeners.
     pub worker_threads: usize,
     /// Maximum UDP queries processed at once outside the receive loop,
     /// across all UDP workers. Fastpath cache hits are not counted.
     pub concurrent_max: usize,
-    /// Number of dedicated `send_to` worker tasks. Defaults to
-    /// [`UdpConfig::default_send_workers`].
-    pub send_workers: usize,
     /// Maximum queries per second accepted from a single source, an IPv4
     /// address or an IPv6 /64 (0 = disabled).
     pub rate_limit_per_sec: u32,
@@ -120,7 +121,6 @@ impl Default for UdpConfig {
             bind_port: 53,
             worker_threads,
             concurrent_max: 4096,
-            send_workers: Self::default_send_workers(worker_threads),
             rate_limit_per_sec: 100,
             rate_limit_slip: 2,
         }
@@ -131,18 +131,6 @@ impl UdpConfig {
     /// Returns the UDP binding address as a `host:port` string.
     pub fn bind_address(&self) -> String {
         format!("{}:{}", self.bind_host, self.bind_port)
-    }
-
-    /// Returns the send worker count used when none is configured: one per
-    /// worker thread.
-    ///
-    /// On loopback and fast links, `sendto` also runs the delivery to the
-    /// receiving socket, so sending a reply costs more CPU than receiving the
-    /// query. Fewer send workers than receive workers caps cache-hit
-    /// throughput at what the send side can push, and replies queue in the
-    /// unbounded send channels meanwhile.
-    pub fn default_send_workers(worker_threads: usize) -> usize {
-        worker_threads.max(1)
     }
 
     pub fn from_env(on_warn: &mut impl FnMut(&str)) -> Self {
@@ -156,20 +144,6 @@ impl UdpConfig {
             on_warn,
         );
 
-        // Explicit value → clamp to minimum 1; unset/invalid → derive from worker_threads.
-        let send_workers = env::var("IXTR_UDP_SEND_WORKERS")
-            .ok()
-            .and_then(|v| match v.parse::<usize>() {
-                Ok(n) => Some(n.max(1)),
-                Err(_) => {
-                    on_warn(&format!(
-                        "IXTR_UDP_SEND_WORKERS={v:?} is not a valid usize, using auto-calculated value"
-                    ));
-                    None
-                }
-            })
-            .unwrap_or_else(|| Self::default_send_workers(worker_threads));
-
         Self {
             bind_host,
             bind_port,
@@ -180,7 +154,6 @@ impl UdpConfig {
                 true,
                 on_warn,
             ),
-            send_workers,
             rate_limit_per_sec: parse_env(
                 "IXTR_DNS_RATE_LIMIT_IP_RPS",
                 defaults.rate_limit_per_sec,
@@ -416,13 +389,18 @@ impl ResolverConfig {
         )
     }
 
-    /// Builds a [`Resolver`] from this config if DNS resolution is enabled.
+    /// Builds a [`Resolver`] from this config if DNS resolution is enabled,
+    /// sending its queries over `transport`.
     ///
     /// Returns `None` when mode is `Off`, when iterative mode is requested (the caller
     /// must load a [`RootHintStore`] and inject the resolver via `with_resolver`), or
     /// when forwarding mode is requested but no valid upstream addresses are found.
     /// Logs warnings for conflicting or invalid settings.
-    pub fn build(&self, logger: &Arc<dyn Logger>) -> Option<Arc<Resolver>> {
+    pub fn build(
+        &self,
+        logger: &Arc<dyn Logger>,
+        transport: DnsTransport,
+    ) -> Option<Arc<Resolver>> {
         if self.mode == ResolverMode::Off {
             return None;
         }
@@ -468,7 +446,7 @@ impl ResolverConfig {
 
                 Some(Arc::new(Resolver::Forwarding(
                     ForwardingResolver::new(upstreams)
-                        .with_upstream_timeout(self.upstream_timeout())
+                        .with_transport(transport)
                         .with_failure_backoff(self.failure_backoff()),
                 )))
             }
@@ -560,6 +538,23 @@ impl Default for IxtrServerConfig {
 }
 
 impl IxtrServerConfig {
+    /// Upstream socket pool tuning. The idle sockets are shared among the
+    /// UDP serving threads, which send most upstream queries.
+    pub fn upstream_socket_pool(&self) -> RetiringPoolConfig {
+        RetiringPoolConfig {
+            threads: self.udp.worker_threads,
+            ..RetiringPoolConfig::default()
+        }
+    }
+
+    /// Transport for queries to upstream servers. Clones share one socket
+    /// pool.
+    pub fn upstream_transport(&self) -> DnsTransport {
+        DnsTransport::default()
+            .with_timeout(self.resolver.upstream_timeout())
+            .with_socket_pool(RetiringPool::new(self.upstream_socket_pool()))
+    }
+
     /// Builds a configuration by overlaying environment variables onto the defaults.
     /// Variables are prefixed with `IXTR_`; unset variables fall back to [`Default`] values.
     /// `on_warn` is called once per invalid or unrecognized env-var value.
@@ -641,14 +636,6 @@ mod tests {
         c.udp.bind_host = "0.0.0.0".to_string();
         c.udp.bind_port = 1553;
         assert_eq!(c.bind_address(), "0.0.0.0:1553");
-    }
-
-    #[test]
-    fn udp_send_workers_default_to_one_per_worker_thread() {
-        let c = IxtrServerConfig::default();
-        assert_eq!(c.udp.send_workers, c.udp.worker_threads);
-        assert_eq!(UdpConfig::default_send_workers(8), 8);
-        assert_eq!(UdpConfig::default_send_workers(0), 1);
     }
 
     #[test]
@@ -882,20 +869,6 @@ mod tests {
             assert!(!IxtrServerConfig::from_env(|_| {}).query.enable_any_query);
         });
 
-        // IXTR_UDP_SEND_WORKERS - explicit positive value used as-is
-        with_var("IXTR_UDP_SEND_WORKERS", "4", || {
-            assert_eq!(IxtrServerConfig::from_env(|_| {}).udp.send_workers, 4);
-        });
-        // IXTR_UDP_SEND_WORKERS - explicit 0 clamped to 1
-        with_var("IXTR_UDP_SEND_WORKERS", "0", || {
-            assert_eq!(IxtrServerConfig::from_env(|_| {}).udp.send_workers, 1);
-        });
-        // IXTR_UDP_SEND_WORKERS - invalid value falls back to one per worker thread
-        with_var("IXTR_UDP_SEND_WORKERS", "not_a_number", || {
-            let c = IxtrServerConfig::from_env(|_| {});
-            assert_eq!(c.udp.send_workers, c.udp.worker_threads);
-        });
-
         // IXTR_API_KEY - set value is stored
         with_var("IXTR_API_KEY", "secret-token", || {
             assert_eq!(
@@ -946,7 +919,10 @@ mod tests {
         let config = ResolverConfig::default();
         assert!(
             config
-                .build(&(Arc::new(NoopLogger) as Arc<dyn Logger>))
+                .build(
+                    &(Arc::new(NoopLogger) as Arc<dyn Logger>),
+                    DnsTransport::default(),
+                )
                 .is_none()
         );
     }
@@ -961,7 +937,10 @@ mod tests {
         };
         assert!(
             config
-                .build(&(Arc::new(NoopLogger) as Arc<dyn Logger>))
+                .build(
+                    &(Arc::new(NoopLogger) as Arc<dyn Logger>),
+                    DnsTransport::default(),
+                )
                 .is_none()
         );
     }
@@ -975,7 +954,10 @@ mod tests {
         };
         assert!(
             config
-                .build(&(Arc::new(NoopLogger) as Arc<dyn Logger>))
+                .build(
+                    &(Arc::new(NoopLogger) as Arc<dyn Logger>),
+                    DnsTransport::default(),
+                )
                 .is_none()
         );
     }
@@ -989,7 +971,10 @@ mod tests {
         };
         assert!(
             config
-                .build(&(Arc::new(NoopLogger) as Arc<dyn Logger>))
+                .build(
+                    &(Arc::new(NoopLogger) as Arc<dyn Logger>),
+                    DnsTransport::default(),
+                )
                 .is_some()
         );
     }

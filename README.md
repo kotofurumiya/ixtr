@@ -180,7 +180,7 @@ Compose.
 | `IXTR_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, `error` (case-insensitive) |
 | `IXTR_DNS_BIND_HOST` | `127.0.0.1` | IP address to bind the DNS server to |
 | `IXTR_DNS_BIND_PORT` | `53` | Port the DNS server listens on |
-| `IXTR_DNS_MAX_THREADS` | `4` | Worker threads for UDP and TCP DNS listeners combined |
+| `IXTR_DNS_MAX_THREADS` | `4` | UDP serving threads, each with its own socket, and the worker threads that serve TCP |
 | `IXTR_DNS_ENABLE_ANY_QUERY` | `false` | Enable QTYPE=ANY queries (disabled per RFC 8482) |
 | `IXTR_DNS_RATE_LIMIT_IP_RPS` | `100` | Max queries per second per source (an IPv4 address or an IPv6 /64), counted for every UDP datagram and every TCP message; `0` disables rate limiting |
 | `IXTR_DNS_RATE_LIMIT_SLIP` | `2` | Every Nth over-limit UDP query gets an empty truncated reply so the client retries over TCP; the rest are dropped. `0` drops them all. Over-limit TCP connections are closed |
@@ -194,7 +194,6 @@ Compose.
 | `IXTR_RESOLVER_FAILURE_CACHE_MAX_SEC` | `300` | Longest failure cache duration (seconds, capped at 300 per RFC 9520) |
 | `IXTR_RESOLVER_ROOT_HINTS_PATH` | *(none)* | File path or HTTP(S) URL to an RFC 1035 zone file listing root hints; required when `IXTR_RESOLVER_MODE=iterative`, ignored otherwise. Read once at startup; priming queries (RFC 9609) keep the list current afterwards |
 | `IXTR_UDP_CONCURRENT_MAX` | `4096` | Max UDP queries processed at once outside the receive loop (cache hits on the fast path are not counted); queries beyond it are dropped |
-| `IXTR_UDP_SEND_WORKERS` | *(auto)* | Dedicated UDP send-to workers; defaults to `IXTR_DNS_MAX_THREADS` |
 | `IXTR_TCP_CONNECTIONS_MAX` | `1000` | Max simultaneous TCP connections |
 | `IXTR_TCP_READ_TIMEOUT_MS` | `500` | TCP read timeout in milliseconds |
 | `IXTR_TCP_MESSAGE_BYTES_MAX` | `4096` | Max DNS message size accepted over TCP in bytes |

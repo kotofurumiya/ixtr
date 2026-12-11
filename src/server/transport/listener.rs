@@ -63,7 +63,6 @@
 //! - `try_wire_fastpath` is transport-agnostic and works for QUIC 0-RTT paths: call it
 //!   before dispatching to a task to serve cached hits without allocation overhead.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,14 +76,12 @@ use crate::server::dns_metrics::{DNS_QUERY_DROPPED, DroppedReason, dns_query_dro
 use crate::server::protocol::{RateLimiter, RateVerdict, RequestContext, Transport};
 use crate::server::query_processor::{AnyQueryProcessor, QueryResult};
 use crate::server::transport::delegate::{
-    TcpReadError, TcpReader, TcpWriter, UdpReceiver, UdpSender,
+    TcpReadError, TcpReader, TcpWriter, UdpDatagram, UdpReceiver, UdpSender,
 };
 use crate::server::transport::tcp::{TcpAcceptor, TcpConnection};
 use crate::server::transport::udp::{UdpSendHandle, UdpTransport};
 use crate::utils::logger::{LogLevel, LogRecord};
 use crate::utils::time::Clock;
-
-type UdpSendItem = (Vec<u8>, SocketAddr);
 
 const SHUTDOWN_POLL_MS: u64 = 100;
 
@@ -121,11 +118,11 @@ pub trait DnsListener {
 /// UDP transport listener.
 ///
 /// Receives datagrams, applies rate limiting, and delegates query processing
-/// to the embedded processor. Responses are forwarded to a shared send worker
-/// via `send_txs` to avoid blocking the receive loop.
+/// to the embedded processor. Replies go out on the socket the query came in
+/// on, from the task that produced them.
 ///
-/// Fastpath hits are answered inline: they never wait, and spawning a task
-/// for each costs more than it saves. Every other query may wait on an
+/// Fastpath hits are answered inline: they never wait on an upstream, and
+/// spawning a task for each costs more than it saves. Every other query may wait on an
 /// upstream, so it runs in its own task; otherwise one slow or unresponsive
 /// upstream would hold up every query behind it on this socket, cache hits
 /// included. `in_flight` bounds those tasks, and a query that finds no
@@ -134,115 +131,88 @@ pub struct UdpServer<C: Clock = crate::utils::time::RealClock> {
     pub(crate) processor: Arc<dyn AnyQueryProcessor>,
     pub(crate) transport: UdpTransport,
     pub(crate) rate_limiter: Arc<RateLimiter<C>>,
-    pub(crate) send_txs: Arc<Vec<mpsc::UnboundedSender<UdpSendItem>>>,
     pub(crate) in_flight: Arc<Semaphore>,
     pub(crate) ctx: Arc<AppContext>,
 }
 
 impl<C: Clock> DnsListener for UdpServer<C> {
-    async fn serve(self, mut shutdown: watch::Receiver<bool>) {
-        let UdpServer {
-            processor,
-            mut transport,
-            rate_limiter,
-            send_txs,
-            in_flight,
-            ctx,
-        } = self;
-        let n_senders = send_txs.len();
-        let mut send_idx = 0usize;
-
+    async fn serve(mut self, mut shutdown: watch::Receiver<bool>) {
+        let sender = self.transport.sender();
         loop {
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() { break; }
                 }
-                result = transport.recv() => {
-                    let datagram = match result {
-                        Ok(d) => d,
-                        Err(e) => {
-                            ctx.logger.log(
-                                LogRecord::new(LogLevel::Warn, "UDP recv error")
-                                    .field("error", e.to_string()),
-                            );
-                            continue;
-                        }
-                    };
-                    if datagram.truncated {
-                        ctx.logger.log(
-                            LogRecord::new(LogLevel::Warn, "UDP datagram may be truncated")
-                                .field("peer", datagram.peer.to_string()),
-                        );
-                    }
-                    let peer = datagram.peer;
-                    // Sources over their per-second query limit are dropped,
-                    // except that a slipped query gets an empty truncated
-                    // reply so a client whose address is spoofed can retry
-                    // over TCP.
-                    let verdict = rate_limiter.check(peer.ip());
-                    if let Some(reason) = DroppedReason::for_rate_verdict(verdict) {
-                        if let Some(metrics) = &ctx.metrics {
-                            metrics.increment_counter(
-                                &DNS_QUERY_DROPPED,
-                                dns_query_dropped_attrs(reason),
-                                1,
-                            );
-                        }
-                        if verdict == RateVerdict::Slip
-                            && let Some(reply) = RawDnsWire::build_truncated_reply(&datagram.data)
-                        {
-                            let idx = send_idx % n_senders;
-                            send_idx = send_idx.wrapping_add(1);
-                            let _ = send_txs[idx].send((reply.into_bytes(), peer));
-                        }
-                        continue;
-                    }
-
-                    // Fastpath: positive cache hit with ≤ 512 bytes and no EDNS.
-                    // Patches and sends without any async overhead.
-                    if let Some(response) = processor.try_wire_fastpath(&datagram.data) {
-                        let idx = send_idx % n_senders;
-                        send_idx = send_idx.wrapping_add(1);
-                        let _ = send_txs[idx].send((response, peer));
-                        continue;
-                    }
-
-                    let Ok(permit) = Arc::clone(&in_flight).try_acquire_owned() else {
-                        if let Some(metrics) = &ctx.metrics {
-                            metrics.increment_counter(
-                                &DNS_QUERY_DROPPED,
-                                dns_query_dropped_attrs(DroppedReason::Overloaded),
-                                1,
-                            );
-                        }
-                        continue;
-                    };
-                    let processor = Arc::clone(&processor);
-                    let tx = send_txs[send_idx % n_senders].clone();
-                    send_idx = send_idx.wrapping_add(1);
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let req_ctx = RequestContext::from_peer(peer.to_string());
-                        let response = match processor
-                            .process_query_dyn(&datagram.data, Transport::Udp, &req_ctx)
-                            .await
-                        {
-                            QueryResult::Response(r) | QueryResult::FormerrResponse(r) => r,
-                            QueryResult::Drop => return,
-                        };
-                        let _ = tx.send((response, peer));
-                    });
-                }
+                result = self.transport.recv() => match result {
+                    Ok(datagram) => self.answer(&sender, datagram).await,
+                    Err(e) => self.ctx.logger.log(
+                        LogRecord::new(LogLevel::Warn, "UDP recv error")
+                            .field("error", e.to_string()),
+                    ),
+                },
             }
         }
     }
 }
 
-/// Receives UDP response items and delivers each via `send_to`.
-pub async fn udp_send_worker(mut rx: mpsc::UnboundedReceiver<UdpSendItem>, sender: UdpSendHandle) {
-    while let Some((response, peer)) = rx.recv().await {
-        let _ = sender.send_to(&response, peer).await;
+impl<C: Clock> UdpServer<C> {
+    /// Answers one query, or drops it when its source is over the rate
+    /// limit or too many queries are already in flight.
+    ///
+    /// A UDP send waits only when the socket buffer is full, and then holding
+    /// off further reads is the right backpressure, so inline replies are
+    /// awaited here.
+    async fn answer(&self, sender: &UdpSendHandle, datagram: UdpDatagram) {
+        let peer = datagram.peer;
+        if datagram.truncated {
+            self.ctx.logger.log(
+                LogRecord::new(LogLevel::Warn, "UDP datagram may be truncated")
+                    .field("peer", peer.to_string()),
+            );
+        }
+        // A slipped query gets an empty truncated reply so that a client
+        // whose address is spoofed can retry over TCP.
+        let verdict = self.rate_limiter.check(peer.ip());
+        if let Some(reason) = DroppedReason::for_rate_verdict(verdict) {
+            self.count_dropped(reason);
+            if verdict == RateVerdict::Slip
+                && let Some(reply) = RawDnsWire::build_truncated_reply(&datagram.data)
+            {
+                let _ = sender.send_to(reply.as_ref(), peer).await;
+            }
+            return;
+        }
+
+        if let Some(response) = self.processor.try_wire_fastpath(&datagram.data) {
+            let _ = sender.send_to(&response, peer).await;
+            return;
+        }
+
+        let Ok(permit) = Arc::clone(&self.in_flight).try_acquire_owned() else {
+            self.count_dropped(DroppedReason::Overloaded);
+            return;
+        };
+        let processor = Arc::clone(&self.processor);
+        let sender = sender.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let req_ctx = RequestContext::from_peer(peer.to_string());
+            let response = match processor
+                .process_query_dyn(&datagram.data, Transport::Udp, &req_ctx)
+                .await
+            {
+                QueryResult::Response(r) | QueryResult::FormerrResponse(r) => r,
+                QueryResult::Drop => return,
+            };
+            let _ = sender.send_to(&response, peer).await;
+        });
+    }
+
+    fn count_dropped(&self, reason: DroppedReason) {
+        if let Some(metrics) = &self.ctx.metrics {
+            metrics.increment_counter(&DNS_QUERY_DROPPED, dns_query_dropped_attrs(reason), 1);
+        }
     }
 }
 
@@ -433,6 +403,7 @@ impl<C: Clock> DnsListener for TcpServer<C> {
 #[cfg(test)]
 mod tests {
     use std::future::Future;
+    use std::net::SocketAddr;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -488,8 +459,6 @@ mod tests {
     async fn spawn_listener(processor: Arc<StubProcessor>, in_flight: usize) -> SocketAddr {
         let (mut transports, addr) = bind_udp("127.0.0.1:0", 1).await.unwrap();
         let transport = transports.remove(0);
-        let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(udp_send_worker(rx, transport.sender()));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         // Keep the listener running until the test's runtime ends.
         std::mem::forget(shutdown_tx);
@@ -497,7 +466,6 @@ mod tests {
             processor,
             transport,
             rate_limiter: Arc::new(RateLimiter::new(0)),
-            send_txs: Arc::new(vec![tx]),
             in_flight: Arc::new(Semaphore::new(in_flight)),
             ctx: Arc::new(AppContext::new(Arc::new(NoopLogger))),
         };

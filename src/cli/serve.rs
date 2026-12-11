@@ -8,12 +8,10 @@ use crate::apiserver::api_server::{ApiServer, ApiServerOpts};
 use crate::config::server_config::{IxtrServerConfig, ResolverMode};
 use crate::dns::dnssec::trust_anchor::root_trust_anchors;
 use crate::dns::dnssec::{DnssecValidator, StandardDnssecValidator};
-use crate::dns::resolver::{
-    DnsTransport, IterativeResolver, Resolver, RetiringPoolConfig, RootHintStore,
-};
+use crate::dns::resolver::{IterativeResolver, Resolver, RootHintStore};
 use crate::server::context::AppContext;
 use crate::server::dns_metrics::{
-    self, DNS_CACHE_ENTRIES, DNS_CACHE_INSERT_REJECTED, DNS_RECORD_COUNT, DNS_ZONE_COUNT,
+    self, DNS_CACHE_ENTRIES, DNS_CACHE_EVICTIONS, DNS_RECORD_COUNT, DNS_ZONE_COUNT,
 };
 use crate::server::dns_server::{IxtrServer, IxtrServerOpts};
 use crate::server::store::{DnsStore, DnsStoreMemory};
@@ -48,12 +46,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // A UDP query in flight may hold an upstream socket, a TCP connection
-    // may hold one more besides its own, and the upstream socket pool of the
-    // resolver keeps sockets open while idle. The margin covers listeners, log output and
-    // the API server.
+    // may hold one more besides its own, and the upstream socket pool keeps
+    // idle sockets on every thread that sends queries: the UDP threads and
+    // the runtime workers serving TCP. The margin covers listeners, log
+    // output and the API server.
+    let query_threads = config.udp.worker_threads * 2;
     let open_files_needed = config.udp.concurrent_max
         + config.tcp.max_connections * 2
-        + RetiringPoolConfig::default().max_idle()
+        + config.upstream_socket_pool().max_idle_total(query_threads)
         + 64;
     match fd_limit::raise_open_files_limit() {
         Ok(Some(limit)) if limit < open_files_needed as u64 => {
@@ -122,9 +122,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     metrics_handle.register_observable_gauge(&DNS_CACHE_ENTRIES, &[], move || {
         store_for_cache_entries.len() as f64
     });
-    let store_for_insert_rejected = Arc::clone(&mem_store);
-    metrics_handle.register_observable_counter(&DNS_CACHE_INSERT_REJECTED, &[], move || {
-        store_for_insert_rejected.insert_rejected()
+    let store_for_evictions = Arc::clone(&mem_store);
+    metrics_handle.register_observable_counter(&DNS_CACHE_EVICTIONS, &[], move || {
+        store_for_evictions.evictions()
     });
     // Seeds every counter/histogram series at zero so /metrics lists
     // the full set of known metrics from process startup, not only
@@ -138,6 +138,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Load root hints and build the iterative resolver if needed. The hint
     // store is kept apart so it can be primed once the shutdown signal exists.
+    // Shared by the iterative resolver and root priming, so both draw from
+    // one socket pool.
+    let upstream_transport = config.upstream_transport();
     let (iterative_resolver, root_hints): (Option<Arc<Resolver>>, Option<Arc<RootHintStore>>) =
         if config.resolver.mode == ResolverMode::Iterative {
             let path = config.resolver.root_hints_path.as_deref().unwrap(); // validated above
@@ -159,7 +162,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let resolver = Arc::new(Resolver::Iterative(Box::new(
                 IterativeResolver::default()
                     .with_roots(Arc::clone(&store))
-                    .with_upstream_timeout(config.resolver.upstream_timeout())
+                    .with_transport(upstream_transport.clone())
                     .with_failure_backoff(config.resolver.failure_backoff()),
             )));
             (Some(resolver), Some(store))
@@ -215,7 +218,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Keep the iterative resolver's root servers current (RFC 9609 priming).
     // Resolution starts from the loaded hints while the first priming runs.
     if let Some(store) = root_hints {
-        let transport = DnsTransport::default().with_timeout(config.resolver.upstream_timeout());
+        let transport = upstream_transport.clone();
         let logger = Arc::clone(&dns_logger);
         let rx_priming = shutdown_rx.clone();
         rt.spawn(async move {

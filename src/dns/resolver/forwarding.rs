@@ -1,7 +1,6 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -70,10 +69,10 @@ impl ForwardingResolver<RealClock> {
 }
 
 impl<C: Clock> ForwardingResolver<C> {
-    /// Sets how long each upstream exchange waits for a reply.
-    pub fn with_upstream_timeout(mut self, timeout: Duration) -> Self {
-        self.transport.timeout = timeout;
-        self
+    /// Sends queries over `transport`, which sets the reply timeout and the
+    /// socket pool.
+    pub fn with_transport(self, transport: DnsTransport) -> Self {
+        Self { transport, ..self }
     }
 
     /// Sets the schedule for how long a query that failed at every upstream is answered with

@@ -6,12 +6,12 @@
 //! referral that carried it, so a zone cannot use its additional section to
 //! plant addresses for later lookups.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::utils::backoff::ExponentialBackoff;
+use crate::utils::container::{ClockCache, Weighted};
 use crate::utils::time::{Clock, RealClock};
 
 /// Longest time a resolved NS address is reused, whatever TTL its records
@@ -19,9 +19,14 @@ use crate::utils::time::{Clock, RealClock};
 /// stale. Matches the default of Unbound's `infra-host-ttl`.
 const MAX_ADDR_TTL: Duration = Duration::from_secs(900);
 
-/// Most NS names remembered at once. Bounds the memory a stream of distinct
-/// glue-less NS names can make the cache hold.
-const MAX_ENTRIES: usize = 10_000;
+/// Approximate bytes of NS names and addresses held at once. Bounds the
+/// memory a stream of distinct glue-less NS names can make the cache hold;
+/// the names read least recently are evicted beyond it.
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bytes charged per entry on top of its addresses: the map slot, the key
+/// and the entry itself.
+const ENTRY_OVERHEAD_BYTES: usize = 128;
 
 /// What the cache knows about one NS name.
 pub(crate) enum NsAddrLookup {
@@ -42,11 +47,13 @@ enum Entry {
     Failed { until: Instant, failures: u32 },
 }
 
-impl Entry {
-    fn until(&self) -> Instant {
-        match self {
-            Entry::Resolved { until, .. } | Entry::Failed { until, .. } => *until,
-        }
+impl Weighted for Entry {
+    fn weight(&self) -> usize {
+        let addrs = match self {
+            Entry::Resolved { addrs, .. } => addrs.len() * size_of::<SocketAddr>(),
+            Entry::Failed { .. } => 0,
+        };
+        addrs + ENTRY_OVERHEAD_BYTES
     }
 }
 
@@ -57,7 +64,7 @@ impl Entry {
 /// with each consecutive failure of the same name, following the resolution
 /// failure caching of RFC 9520 §3.2.
 pub(crate) struct NsAddrCache<C: Clock = RealClock> {
-    entries: Mutex<HashMap<String, Entry>>,
+    entries: ClockCache<String, Entry>,
     failure_backoff: ExponentialBackoff,
     clock: Arc<C>,
 }
@@ -73,7 +80,7 @@ impl<C: Clock> NsAddrCache<C> {
     /// Creates a cache like [`NsAddrCache::new`] that reads the time from `clock`.
     pub(crate) fn with_clock(failure_backoff: ExponentialBackoff, clock: Arc<C>) -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            entries: ClockCache::new(MAX_BYTES),
             failure_backoff,
             clock,
         }
@@ -81,15 +88,16 @@ impl<C: Clock> NsAddrCache<C> {
 
     /// Returns what is remembered about `ns_name`. Names compare case-insensitively.
     pub(crate) fn lookup(&self, ns_name: &str) -> NsAddrLookup {
-        let entries = self.entries.lock().unwrap();
         let now = self.clock.now_monotonic();
-        match entries.get(&ns_name.to_ascii_lowercase()) {
-            Some(Entry::Resolved { addrs, until }) if now < *until => {
-                NsAddrLookup::Addrs(addrs.clone())
-            }
-            Some(Entry::Failed { until, .. }) if now < *until => NsAddrLookup::RecentlyFailed,
-            _ => NsAddrLookup::Unknown,
-        }
+        self.entries
+            .get(ns_name.to_ascii_lowercase().as_str(), |entry| match entry {
+                Entry::Resolved { addrs, until } if now < *until => {
+                    Some(NsAddrLookup::Addrs(addrs.clone()))
+                }
+                Entry::Failed { until, .. } if now < *until => Some(NsAddrLookup::RecentlyFailed),
+                _ => None,
+            })
+            .unwrap_or(NsAddrLookup::Unknown)
     }
 
     /// Remembers that `ns_name` resolved to `addrs`, for `ttl` capped at
@@ -100,8 +108,9 @@ impl<C: Clock> NsAddrCache<C> {
         }
         let now = self.clock.now_monotonic();
         let until = now + ttl.min(MAX_ADDR_TTL);
-        let mut entries = self.entries.lock().unwrap();
-        Self::insert(&mut entries, ns_name, Entry::Resolved { addrs, until }, now);
+        self.entries.update(ns_name.to_ascii_lowercase(), |slot| {
+            *slot = Some(Entry::Resolved { addrs, until });
+        });
     }
 
     /// Remembers that resolving `ns_name` failed.
@@ -111,37 +120,19 @@ impl<C: Clock> NsAddrCache<C> {
     /// expiring; otherwise the backoff starts over.
     pub(crate) fn store_failure(&self, ns_name: &str) {
         let now = self.clock.now_monotonic();
-        let mut entries = self.entries.lock().unwrap();
-        let prior_failures = match entries.get(&ns_name.to_ascii_lowercase()) {
-            Some(Entry::Failed { until, failures })
-                if now.saturating_duration_since(*until) < self.failure_backoff.max() =>
-            {
-                *failures
-            }
-            _ => 0,
-        };
-        let failures = prior_failures.saturating_add(1);
-        let until = now + self.failure_backoff.delay(failures);
-        Self::insert(
-            &mut entries,
-            ns_name,
-            Entry::Failed { until, failures },
-            now,
-        );
-    }
-
-    /// Stores `entry` for `ns_name`. Expired entries are swept only once the
-    /// cache reaches [`MAX_ENTRIES`], and an entry that still finds it full is
-    /// dropped unless it replaces one already held for the same name.
-    fn insert(entries: &mut HashMap<String, Entry>, ns_name: &str, entry: Entry, now: Instant) {
-        let key = ns_name.to_ascii_lowercase();
-        if entries.len() >= MAX_ENTRIES && !entries.contains_key(&key) {
-            entries.retain(|_, e| e.until() > now);
-            if entries.len() >= MAX_ENTRIES {
-                return;
-            }
-        }
-        entries.insert(key, entry);
+        self.entries.update(ns_name.to_ascii_lowercase(), |slot| {
+            let prior_failures = match slot {
+                Some(Entry::Failed { until, failures })
+                    if now.saturating_duration_since(*until) < self.failure_backoff.max() =>
+                {
+                    *failures
+                }
+                _ => 0,
+            };
+            let failures = prior_failures.saturating_add(1);
+            let until = now + self.failure_backoff.delay(failures);
+            *slot = Some(Entry::Failed { until, failures });
+        });
     }
 }
 

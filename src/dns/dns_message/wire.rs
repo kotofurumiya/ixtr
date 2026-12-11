@@ -217,6 +217,16 @@ impl RawDnsWire {
         }
     }
 
+    /// Length of the message in bytes.
+    pub fn len(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// `true` for a message with no bytes at all.
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
     /// Consumes the wrapper and returns the raw bytes, avoiding a copy.
     pub fn into_bytes(self) -> Vec<u8> {
         self.buffer.into_vec()

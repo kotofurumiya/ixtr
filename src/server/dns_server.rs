@@ -20,7 +20,7 @@ use crate::server::errors::IxtrError;
 use crate::server::protocol::{QueryHandler, RateLimiter, RateVerdict, RequestContext, Transport};
 use crate::server::query_processor::{AnyQueryProcessor, QueryProcessor, QueryResult};
 use crate::server::store::{DnsStore, DnsStoreMemory};
-use crate::server::transport::listener::{DnsListener, TcpServer, UdpServer, udp_send_worker};
+use crate::server::transport::listener::{DnsListener, TcpServer, UdpServer};
 use crate::server::transport::{TcpAcceptor, TcpConnection, UdpTransport, bind_tcp, bind_udp};
 use crate::server::zone_registry::ZoneRegistry;
 use crate::utils::logger::{JsonLogger, LogLevel, LogRecord, Logger};
@@ -87,8 +87,6 @@ struct ServerOptsConfig {
     n_workers: usize,
     /// Per-worker concurrent TCP connection budget.
     tcp_budget: usize,
-    /// Number of dedicated `send_to` worker tasks shared across all UDP workers.
-    udp_send_workers: usize,
     /// Maximum UDP queries processed at once off the receive loop, across all
     /// UDP workers.
     udp_concurrent_max: usize,
@@ -112,7 +110,7 @@ impl IxtrServerOpts {
         ));
         let ctx = Arc::new(AppContext::new(Arc::clone(&logger)));
         let store = Arc::new(DnsStoreMemory::new());
-        let resolver = config.resolver.build(&logger);
+        let resolver = config.resolver.build(&logger, config.upstream_transport());
 
         let n = config.udp.worker_threads;
         Self {
@@ -135,7 +133,6 @@ impl IxtrServerOpts {
                 tcp_max_message_bytes: config.tcp.max_message_bytes,
                 n_workers: n,
                 tcp_budget: (config.tcp.max_connections / n).max(1),
-                udp_send_workers: config.udp.send_workers,
                 udp_concurrent_max: config.udp.concurrent_max,
             },
         }
@@ -245,8 +242,6 @@ pub struct IxtrServer<C: Clock = RealClock> {
     n_workers: usize,
     /// Per-worker concurrent TCP connection budget.
     tcp_budget: usize,
-    /// Number of dedicated `send_to` worker tasks shared across all UDP workers.
-    udp_send_workers: usize,
     /// Maximum UDP queries processed at once off the receive loop, across all
     /// UDP workers.
     udp_concurrent_max: usize,
@@ -263,7 +258,6 @@ impl<C: Clock> Clone for IxtrServer<C> {
             rate_limiter: Arc::clone(&self.rate_limiter),
             n_workers: self.n_workers,
             tcp_budget: self.tcp_budget,
-            udp_send_workers: self.udp_send_workers,
             udp_concurrent_max: self.udp_concurrent_max,
         }
     }
@@ -322,7 +316,6 @@ impl<C: Clock> IxtrServer<C> {
             rate_limiter: Arc::new(opts.typed.rate_limiter),
             n_workers: opts.config.n_workers,
             tcp_budget: opts.config.tcp_budget,
-            udp_send_workers: opts.config.udp_send_workers,
             udp_concurrent_max: opts.config.udp_concurrent_max,
         }
     }
@@ -454,7 +447,6 @@ impl<C: Clock> BoundIxtrServer<C> {
 
     /// Drives DNS listener tasks until `shutdown` signals `true`.
     pub async fn serve(self, shutdown: watch::Receiver<bool>) {
-        use tokio::sync::mpsc;
         use tokio::task::JoinSet;
 
         let BoundIxtrServer {
@@ -464,32 +456,21 @@ impl<C: Clock> BoundIxtrServer<C> {
             ..
         } = self;
 
-        // Build N send channels; all send workers share the first socket's sender.
-        // For UDP, any socket can send responses: the OS routes by destination address.
-        let shared_sender = udp_transports[0].sender();
-        let (send_txs, send_rxs): (Vec<_>, Vec<_>) = (0..server.udp_send_workers)
-            .map(|_| mpsc::unbounded_channel::<(Vec<u8>, SocketAddr)>())
-            .unzip();
-        let send_txs = Arc::new(send_txs);
-
         let udp_in_flight = Arc::new(tokio::sync::Semaphore::new(server.udp_concurrent_max));
 
         let mut set = JoinSet::new();
-        for rx in send_rxs {
-            set.spawn(udp_send_worker(rx, shared_sender.clone()));
-        }
-        for transport in udp_transports {
-            set.spawn(
-                UdpServer {
-                    processor: Arc::clone(&server.processor),
-                    transport,
-                    rate_limiter: Arc::clone(&server.rate_limiter),
-                    send_txs: Arc::clone(&send_txs),
-                    in_flight: Arc::clone(&udp_in_flight),
-                    ctx: Arc::clone(&server.ctx),
-                }
-                .serve(shutdown.clone()),
-            );
+        for (i, transport) in udp_transports.into_iter().enumerate() {
+            let udp = UdpThread {
+                processor: Arc::clone(&server.processor),
+                transport,
+                rate_limiter: Arc::clone(&server.rate_limiter),
+                in_flight: Arc::clone(&udp_in_flight),
+                ctx: Arc::clone(&server.ctx),
+            };
+            let done = udp.spawn(i, shutdown.clone());
+            set.spawn(async move {
+                let _ = done.await;
+            });
         }
         for acceptor in tcp_acceptors {
             set.spawn(
@@ -506,8 +487,62 @@ impl<C: Clock> BoundIxtrServer<C> {
             );
         }
 
-        drop(send_txs);
-
         while set.join_next().await.is_some() {}
+    }
+}
+
+/// One UDP socket and what its thread needs to serve it.
+///
+/// Each socket is served on its own OS thread with a single-threaded runtime.
+/// A query then runs start to finish on the thread that received it, upstream
+/// exchange included, so serving it never wakes another thread. The kernel
+/// spreads queries across the sockets by source address (`SO_REUSEPORT`).
+struct UdpThread<C: Clock> {
+    processor: Arc<dyn AnyQueryProcessor>,
+    transport: UdpTransport,
+    rate_limiter: Arc<RateLimiter<C>>,
+    in_flight: Arc<tokio::sync::Semaphore>,
+    ctx: Arc<AppContext>,
+}
+
+impl<C: Clock> UdpThread<C> {
+    /// Starts the thread and returns a receiver that resolves once it stops
+    /// serving, after `shutdown` signals `true`.
+    ///
+    /// Panics if the thread or its runtime cannot be created.
+    fn spawn(
+        self,
+        index: usize,
+        shutdown: watch::Receiver<bool>,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name(format!("ixtr-udp-{index}"))
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("failed to build UDP runtime");
+                rt.block_on(self.serve(shutdown));
+                let _ = done_tx.send(());
+            })
+            .expect("failed to spawn UDP thread");
+        done_rx
+    }
+
+    async fn serve(self, shutdown: watch::Receiver<bool>) {
+        let transport = self
+            .transport
+            .into_current_runtime()
+            .expect("UDP socket is not shared before its thread starts");
+        UdpServer {
+            processor: self.processor,
+            transport,
+            rate_limiter: self.rate_limiter,
+            in_flight: self.in_flight,
+            ctx: self.ctx,
+        }
+        .serve(shutdown)
+        .await;
     }
 }

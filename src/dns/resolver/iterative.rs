@@ -185,10 +185,10 @@ impl IterativeResolver {
         Self { roots, ..self }
     }
 
-    /// Sets how long each exchange with a name server waits for a reply.
-    pub fn with_upstream_timeout(mut self, timeout: Duration) -> Self {
-        self.transport.timeout = timeout;
-        self
+    /// Sends queries over `transport`, which sets the reply timeout and the
+    /// socket pool.
+    pub fn with_transport(self, transport: DnsTransport) -> Self {
+        Self { transport, ..self }
     }
 
     /// Sets the schedule for how long a failed resolution is not attempted again
