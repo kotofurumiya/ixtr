@@ -64,7 +64,7 @@ async fn referral_loop_servfail() {
 
     // Pin ns1.loop.test to the auth server's own address, completing the loop.
     let resolver = Arc::new(
-        IterativeResolver::new(1)
+        IterativeResolver::default()
             .with_root_hints(vec![auth.udp_addr])
             .with_ns_addrs([("ns1.loop.test", auth.udp_addr)]),
     );
@@ -178,7 +178,7 @@ async fn three_hop_delegation_end_to_end() {
     let root = helpers::spawn_non_recursive_with_store(root_store).await;
 
     let resolver = Arc::new(
-        IterativeResolver::new(4)
+        IterativeResolver::default()
             .with_root_hints(vec![root.udp_addr])
             .with_ns_addrs([
                 ("ns1.tld.test", tld.udp_addr),

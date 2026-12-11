@@ -286,12 +286,6 @@ pub struct ResolverConfig {
     /// Upstream resolver addresses in priority order (e.g. ["8.8.8.8", "1.1.1.1:53"]).
     /// Only used when `mode = Forwarding`.
     pub upstreams: Vec<String>,
-    /// Number of upstream UDP sockets per upstream address per worker thread.
-    /// Only used when `mode = Forwarding`.
-    pub socket_pool_per_thread: usize,
-    /// Hard cap on total upstream sockets.
-    /// Only used when `mode = Forwarding`.
-    pub socket_pool_per_thread_max: usize,
     /// Source for iterative mode root hints: file path or HTTP(S) URL to an RFC 1035
     /// zone file. Required when `mode = Iterative`; read from `IXTR_RESOLVER_ROOT_HINTS_PATH`.
     pub root_hints_path: Option<String>,
@@ -313,8 +307,6 @@ impl Default for ResolverConfig {
             cache_positive_ttl_override: None,
             cache_negative_ttl_override: None,
             upstreams: Vec::new(),
-            socket_pool_per_thread: 8,
-            socket_pool_per_thread_max: usize::MAX,
             root_hints_path: None,
             upstream_timeout_ms: 5_000,
             failure_cache_secs: 5,
@@ -351,20 +343,6 @@ impl ResolverConfig {
                     .collect()
             })
             .unwrap_or(defaults.upstreams);
-
-        let socket_pool_per_thread = parse_env(
-            "IXTR_RESOLVER_SOCKET_POOL_PER_THREAD",
-            defaults.socket_pool_per_thread,
-            true,
-            on_warn,
-        );
-
-        let socket_pool_per_thread_max = parse_env(
-            "IXTR_RESOLVER_SOCKET_POOL_MAX",
-            defaults.socket_pool_per_thread_max,
-            true,
-            on_warn,
-        );
 
         let root_hints_path = env::var("IXTR_RESOLVER_ROOT_HINTS_PATH")
             .ok()
@@ -413,8 +391,6 @@ impl ResolverConfig {
             cache_positive_ttl_override,
             cache_negative_ttl_override,
             upstreams,
-            socket_pool_per_thread,
-            socket_pool_per_thread_max,
             root_hints_path,
             upstream_timeout_ms,
             failure_cache_secs,
@@ -442,9 +418,7 @@ impl ResolverConfig {
     /// must load a [`RootHintStore`] and inject the resolver via `with_resolver`), or
     /// when forwarding mode is requested but no valid upstream addresses are found.
     /// Logs warnings for conflicting or invalid settings.
-    ///
-    /// `worker_threads` is required for forwarding mode to size the socket pool correctly.
-    pub fn build(&self, logger: &Arc<dyn Logger>, worker_threads: usize) -> Option<Arc<Resolver>> {
+    pub fn build(&self, logger: &Arc<dyn Logger>) -> Option<Arc<Resolver>> {
         if self.mode == ResolverMode::Off {
             return None;
         }
@@ -489,14 +463,9 @@ impl ResolverConfig {
                 }
 
                 Some(Arc::new(Resolver::Forwarding(
-                    ForwardingResolver::new(
-                        upstreams,
-                        self.socket_pool_per_thread,
-                        self.socket_pool_per_thread_max,
-                        worker_threads,
-                    )
-                    .with_upstream_timeout(self.upstream_timeout())
-                    .with_failure_backoff(self.failure_backoff()),
+                    ForwardingResolver::new(upstreams)
+                        .with_upstream_timeout(self.upstream_timeout())
+                        .with_failure_backoff(self.failure_backoff()),
                 )))
             }
         }
@@ -976,7 +945,7 @@ mod tests {
         let config = ResolverConfig::default();
         assert!(
             config
-                .build(&(Arc::new(NoopLogger) as Arc<dyn Logger>), 4)
+                .build(&(Arc::new(NoopLogger) as Arc<dyn Logger>))
                 .is_none()
         );
     }
@@ -991,7 +960,7 @@ mod tests {
         };
         assert!(
             config
-                .build(&(Arc::new(NoopLogger) as Arc<dyn Logger>), 4)
+                .build(&(Arc::new(NoopLogger) as Arc<dyn Logger>))
                 .is_none()
         );
     }
@@ -1005,7 +974,7 @@ mod tests {
         };
         assert!(
             config
-                .build(&(Arc::new(NoopLogger) as Arc<dyn Logger>), 4)
+                .build(&(Arc::new(NoopLogger) as Arc<dyn Logger>))
                 .is_none()
         );
     }
@@ -1019,7 +988,7 @@ mod tests {
         };
         assert!(
             config
-                .build(&(Arc::new(NoopLogger) as Arc<dyn Logger>), 4)
+                .build(&(Arc::new(NoopLogger) as Arc<dyn Logger>))
                 .is_some()
         );
     }

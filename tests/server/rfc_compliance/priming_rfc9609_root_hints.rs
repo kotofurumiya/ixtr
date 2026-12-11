@@ -74,7 +74,7 @@ async fn rfc9609_priming_replaces_hints_with_live_root_ns_addresses() {
     let server = tokio::spawn(serve_one_priming_response(root));
 
     let store = store_with_addrs(vec![hint]);
-    let transport = DnsTransport::new(1).with_timeout(Duration::from_secs(2));
+    let transport = DnsTransport::default().with_timeout(Duration::from_secs(2));
     let ttl = store.prime(&transport).await.unwrap();
     server.await.unwrap();
 
@@ -97,7 +97,7 @@ async fn rfc9609_priming_failure_preserves_existing_hints() {
     let hint = silent.local_addr().unwrap();
 
     let store = store_with_addrs(vec![hint]);
-    let transport = DnsTransport::new(1).with_timeout(Duration::from_millis(200));
+    let transport = DnsTransport::default().with_timeout(Duration::from_millis(200));
     assert!(store.prime(&transport).await.is_err());
 
     assert_eq!(store.addrs(), vec![hint]);

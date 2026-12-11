@@ -38,7 +38,7 @@ async fn a_record_end_to_end() {
 
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
     let resolver_store = Arc::new(DnsStoreMemory::new());
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::clone(&resolver_store), resolver).await;
 
     let query = DnsMessage::query(0x1234, "host.iter.test", RecordType::A).to_bytes();
@@ -65,7 +65,7 @@ async fn aaaa_record_end_to_end() {
 
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
     let resolver_store = Arc::new(DnsStoreMemory::new());
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::clone(&resolver_store), resolver).await;
 
     let query = DnsMessage::query(0x2345, "v6host.iter.test", RecordType::AAAA).to_bytes();
@@ -85,7 +85,7 @@ async fn aaaa_record_end_to_end() {
 async fn nxdomain_propagated() {
     let auth_store = Arc::new(DnsStoreMemory::new());
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::new(DnsStoreMemory::new()), resolver).await;
 
     let query = DnsMessage::query(0x0001, "missing.iter.test", RecordType::A).to_bytes();
@@ -109,7 +109,7 @@ async fn cname_qtype_direct() {
     );
 
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::new(DnsStoreMemory::new()), resolver).await;
 
     let query = DnsMessage::query(0x0001, "alias.iter.test", RecordType::CNAME).to_bytes();
@@ -180,7 +180,7 @@ async fn cname_chain_followed() {
     );
 
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let resolver_store = Arc::new(DnsStoreMemory::new());
     let srv = helpers::spawn_with_resolver(Arc::clone(&resolver_store), resolver).await;
 
@@ -228,7 +228,7 @@ async fn txid_patched_to_client_value() {
     );
 
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::new(DnsStoreMemory::new()), resolver).await;
 
     let query = DnsMessage::query(0xBEEF, "txid.iter.test", RecordType::A).to_bytes();
@@ -255,7 +255,7 @@ async fn result_cached_in_resolver() {
 
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
     let resolver_store = Arc::new(DnsStoreMemory::new());
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::clone(&resolver_store), resolver).await;
 
     let query = DnsMessage::query(0x0001, "cached.iter.test", RecordType::A).to_bytes();
@@ -286,7 +286,7 @@ async fn second_query_served_from_cache() {
 
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
     let resolver_store = Arc::new(DnsStoreMemory::new());
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::clone(&resolver_store), resolver).await;
 
     // First query: resolver contacts auth server and caches the result.
@@ -369,7 +369,7 @@ async fn delegation_via_ns_referral() {
     let root = helpers::spawn_non_recursive_with_store(Arc::clone(&root_store)).await;
 
     let resolver = Arc::new(
-        IterativeResolver::new(1)
+        IterativeResolver::default()
             .with_root_hints(vec![root.udp_addr])
             .with_ns_addrs([("ns1.deleg.test", zone.udp_addr)]),
     );
@@ -399,7 +399,7 @@ async fn servfail_on_unreachable_auth() {
         addr
     };
 
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![dead_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![dead_addr]));
     let srv = helpers::spawn_with_resolver(Arc::new(DnsStoreMemory::new()), resolver).await;
 
     let query = DnsMessage::query(0x0001, "any.iter.test", RecordType::A).to_bytes();
@@ -453,7 +453,7 @@ async fn cname_loop_returns_servfail() {
     }
 
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::new(DnsStoreMemory::new()), resolver).await;
 
     let query = DnsMessage::query(0x0001, "loop-a.iter.test", RecordType::A).to_bytes();
@@ -476,7 +476,7 @@ async fn cname_loop_returns_servfail() {
 async fn formerr_on_qr1_to_resolver() {
     let auth_store = Arc::new(DnsStoreMemory::new());
     let auth = helpers::spawn_non_recursive_with_store(Arc::clone(&auth_store)).await;
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth.udp_addr]));
     let srv = helpers::spawn_with_resolver(Arc::new(DnsStoreMemory::new()), resolver).await;
 
     let forged = helpers::build_custom_query(0x0001, "victim.iter.test", RecordType::A, |h| {

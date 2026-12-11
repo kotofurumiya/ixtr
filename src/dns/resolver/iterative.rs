@@ -148,22 +148,23 @@ pub struct IterativeResolver {
     ns_addrs: HashMap<String, SocketAddr>,
 }
 
-impl IterativeResolver {
+impl Default for IterativeResolver {
     /// Creates a resolver with an empty root hint store.
     ///
     /// Call `with_roots` to inject a pre-loaded [`RootHintStore`] before use.
-    /// `pool_size_per_thread` controls the UDP socket pool depth per thread.
-    pub fn new(pool_size_per_thread: usize) -> Self {
+    fn default() -> Self {
         Self {
             roots: Arc::new(RootHintStore::new()),
-            transport: DnsTransport::new(pool_size_per_thread),
+            transport: DnsTransport::default(),
             inflight: Arc::new(InflightTracker::default()),
             ns_addr_cache: NsAddrCache::new(DEFAULT_FAILURE_BACKOFF),
             max_hops: DEFAULT_MAX_HOPS,
             ns_addrs: HashMap::new(),
         }
     }
+}
 
+impl IterativeResolver {
     /// Sets the root hint store used as the starting point for iteration.
     ///
     /// The store must be populated (via `RootHintStore::load`) before the resolver

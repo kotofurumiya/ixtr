@@ -160,7 +160,7 @@ async fn cname_into_another_signed_zone_is_authenticated() {
     );
 
     let auth_srv = helpers::spawn_non_recursive_with_store(Arc::clone(&auth.store)).await;
-    let resolver = Arc::new(IterativeResolver::new(1).with_root_hints(vec![auth_srv.udp_addr]));
+    let resolver = Arc::new(IterativeResolver::default().with_root_hints(vec![auth_srv.udp_addr]));
     let anchors = Box::leak(Box::new([root.trust_anchor()]));
     let srv = helpers::spawn_with_resolver_and_validator(
         Arc::new(DnsStoreMemory::new()),
