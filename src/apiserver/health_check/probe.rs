@@ -29,7 +29,13 @@ impl RealProbeExecutor {
     pub fn new() -> Self {
         // No global timeout on the client itself; each probe call passes its own
         // per-request timeout via the RequestBuilder.
+        //
+        // Redirects are not followed. Probe targets come from API callers and
+        // ixtr may sit on a network the caller cannot reach; following a 3xx
+        // would let an external URL bounce the probe to an internal address.
+        // A redirect therefore surfaces as a non-2xx status and fails the probe.
         let http_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build reqwest client for health check probes");
         Self { http_client }
@@ -60,7 +66,8 @@ impl ProbeExecutor for RealProbeExecutor {
                 }
 
                 HealthCheckProbe::Http { url, method } => {
-                    // Any 2xx response counts as healthy; non-2xx and errors count as failed.
+                    // Any 2xx response counts as healthy; non-2xx (including 3xx) and
+                    // errors count as failed.
                     let effective_method = method.as_ref().unwrap_or(&HttpMethod::Get);
                     let request = match effective_method {
                         HttpMethod::Get => self.http_client.get(url),
@@ -105,5 +112,54 @@ impl ProbeExecutor for FakeProbeExecutor {
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         let result = self.results.lock().unwrap().pop_front().unwrap_or(false);
         Box::pin(std::future::ready(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::response::Redirect;
+    use axum::routing::get;
+
+    use super::*;
+
+    /// Serves `/ok` (200) and `/redirect` (302 to `/ok`) on an ephemeral port.
+    async fn spawn_http_target() -> std::net::SocketAddr {
+        let app = Router::new()
+            .route("/ok", get(|| async { StatusCode::OK }))
+            .route("/redirect", get(|| async { Redirect::to("/ok") }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        addr
+    }
+
+    fn http_probe(url: String) -> HealthCheckProbe {
+        HealthCheckProbe::Http { url, method: None }
+    }
+
+    #[tokio::test]
+    async fn http_probe_succeeds_on_2xx() {
+        let addr = spawn_http_target().await;
+        let probe = http_probe(format!("http://{addr}/ok"));
+
+        let healthy = RealProbeExecutor::new()
+            .execute(&probe, Duration::from_secs(2))
+            .await;
+
+        assert!(healthy);
+    }
+
+    #[tokio::test]
+    async fn http_probe_fails_on_redirect_even_when_target_is_healthy() {
+        let addr = spawn_http_target().await;
+        let probe = http_probe(format!("http://{addr}/redirect"));
+
+        let healthy = RealProbeExecutor::new()
+            .execute(&probe, Duration::from_secs(2))
+            .await;
+
+        assert!(!healthy, "a 3xx must not be followed to its healthy target");
     }
 }

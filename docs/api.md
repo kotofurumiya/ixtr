@@ -517,7 +517,7 @@ Both routes take the same request body, shown in the minimal and full examples a
 | Type | Additional fields | Description |
 |---|---|---|
 | `"tcp"` | `host` (string), `port` (u16) | Opens a TCP connection to the given host and port |
-| `"http"` | `url` (string), `method` (`"get"` / `"head"` / `"post"`, optional) | Sends an HTTP request; 2xx = success. Default method is `get` |
+| `"http"` | `url` (string), `method` (`"get"` / `"head"` / `"post"`, optional) | Sends an HTTP request; 2xx = success. Redirects are not followed, so a 3xx fails the probe. Default method is `get` |
 
 Readiness gates DNS eligibility. Liveness is informational only.
 
