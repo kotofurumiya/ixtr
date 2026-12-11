@@ -48,6 +48,15 @@ impl Default for SocketPoolConfig {
     }
 }
 
+impl SocketPoolConfig {
+    /// Most idle sockets the pool keeps open. Queries in flight return their
+    /// sockets on top of the `min_idle` kept idle, so the pool holds up to
+    /// twice that.
+    pub fn max_idle(&self) -> usize {
+        self.min_idle * 2
+    }
+}
+
 struct IdleSocket {
     sock: UdpSocket,
     opened: Instant,
@@ -123,9 +132,7 @@ impl SocketPool {
             return;
         }
         let mut idle = self.idle(target).lock().unwrap();
-        // Queries in flight return their sockets on top of the `min_idle`
-        // kept idle; beyond twice that the extra sockets are not needed.
-        if idle.len() < config.min_idle * 2 {
+        if idle.len() < config.max_idle() {
             idle.push(IdleSocket {
                 sock: pooled.sock,
                 opened: pooled.opened,
