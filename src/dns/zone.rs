@@ -64,29 +64,46 @@ impl fmt::Display for ZoneFile {
 }
 
 impl ZoneFile {
-    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ZoneError> {
-        std::fs::read_to_string(path)?.parse()
+    /// Reads and parses the zone file at `path`. See [`ZoneFile::parse`] for
+    /// the meaning of `origin`.
+    pub fn from_file(path: impl AsRef<Path>, origin: Option<Domain>) -> Result<Self, ZoneError> {
+        Self::parse(&std::fs::read_to_string(path)?, origin)
     }
 
-    pub async fn from_url(url: &str) -> Result<Self, ZoneError> {
-        let text = reqwest::get(url)
+    /// Fetches and parses the zone file at `url`. A non-success HTTP status is
+    /// an error. See [`ZoneFile::parse`] for the meaning of `origin`.
+    pub async fn from_url(url: &str, origin: Option<Domain>) -> Result<Self, ZoneError> {
+        let http_err = |e: reqwest::Error| ZoneError::HttpError(e.to_string());
+        // Some servers, www.internic.net among them, answer 403 to requests
+        // that carry no User-Agent.
+        let client = reqwest::Client::builder()
+            .user_agent(concat!("ixtr/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(http_err)?;
+        let text = client
+            .get(url)
+            .send()
             .await
-            .map_err(|e| ZoneError::HttpError(e.to_string()))?
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(http_err)?
             .text()
             .await
-            .map_err(|e| ZoneError::HttpError(e.to_string()))?;
-        text.parse()
+            .map_err(http_err)?;
+        Self::parse(&text, origin)
     }
-}
 
-impl FromStr for ZoneFile {
-    type Err = ZoneError;
-
-    fn from_str(s: &str) -> Result<Self, ZoneError> {
+    /// Parses master file text.
+    ///
+    /// `origin` is the origin in effect before any `$ORIGIN` directive, the
+    /// one RFC 1035 §5.1 leaves to the loading context; a root hints file,
+    /// for instance, has no `$ORIGIN` and is read with the root as origin.
+    /// With `None`, the text itself must set the origin, or parsing fails
+    /// with [`ZoneError::MissingOrigin`].
+    pub fn parse(s: &str, origin: Option<Domain>) -> Result<Self, ZoneError> {
         let logical_lines = preprocess(s)?;
 
         let mut state = ParseState {
-            origin: None,
+            origin,
             default_ttl: None,
             last_name: None,
             last_ttl: None,
@@ -135,6 +152,15 @@ impl FromStr for ZoneFile {
             default_ttl,
             records,
         })
+    }
+}
+
+impl FromStr for ZoneFile {
+    type Err = ZoneError;
+
+    /// Parses text that sets its own origin with `$ORIGIN`.
+    fn from_str(s: &str) -> Result<Self, ZoneError> {
+        Self::parse(s, None)
     }
 }
 
@@ -566,8 +592,75 @@ mod tests {
     }
 
     #[test]
+    fn parse_uses_the_context_origin_until_the_text_sets_one() {
+        let input = ". 3600000 NS A.ROOT-SERVERS.NET.\n\
+                     A.ROOT-SERVERS.NET. 3600000 A 198.41.0.4\n\
+                     b 60 A 192.0.2.1\n";
+
+        let zone = ZoneFile::parse(input, Some(Domain::new("."))).unwrap();
+        assert_eq!(zone.records.len(), 3);
+        assert_eq!(zone.records[0].name, Domain::new("."));
+        assert_eq!(zone.records[1].name, Domain::new("A.ROOT-SERVERS.NET"));
+        assert_eq!(zone.records[2].name, Domain::new("b"));
+
+        let err = ZoneFile::parse(input, None).unwrap_err();
+        assert!(matches!(err, ZoneError::MissingOrigin));
+    }
+
+    #[test]
+    fn parse_lets_origin_directive_override_the_context_origin() {
+        let input = "$ORIGIN example.com.\nwww 60 A 192.0.2.1\n";
+        let zone = ZoneFile::parse(input, Some(Domain::new("."))).unwrap();
+        assert_eq!(zone.records[0].name, Domain::new("www.example.com"));
+    }
+
+    /// Serves a root hints body, but answers 403 to requests without a
+    /// User-Agent, as www.internic.net does.
+    async fn spawn_hints_server() -> std::net::SocketAddr {
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::routing::get;
+
+        async fn named_root(headers: HeaderMap) -> (StatusCode, &'static str) {
+            if headers.contains_key(header::USER_AGENT) {
+                (StatusCode::OK, ". 3600000 NS A.ROOT-SERVERS.NET.\n")
+            } else {
+                (StatusCode::FORBIDDEN, "403: Forbidden")
+            }
+        }
+
+        let app = axum::Router::new()
+            .route("/named.root", get(named_root))
+            .route(
+                "/missing",
+                get(|| async { (StatusCode::NOT_FOUND, "@ A 1.2.3.4") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    #[tokio::test]
+    async fn from_url_sends_a_user_agent() {
+        let addr = spawn_hints_server().await;
+        let zone = ZoneFile::from_url(&format!("http://{addr}/named.root"), Some(Domain::new(".")))
+            .await
+            .unwrap();
+        assert_eq!(zone.records.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn from_url_rejects_an_error_status_instead_of_parsing_its_body() {
+        let addr = spawn_hints_server().await;
+        let err = ZoneFile::from_url(&format!("http://{addr}/missing"), Some(Domain::new(".")))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ZoneError::HttpError(_)), "{err:?}");
+    }
+
+    #[test]
     fn test_from_file_not_found() {
-        let err = ZoneFile::from_file("/nonexistent/path/zone.txt").unwrap_err();
+        let err = ZoneFile::from_file("/nonexistent/path/zone.txt", None).unwrap_err();
         assert!(matches!(err, ZoneError::IoError(_)));
     }
 
@@ -577,7 +670,7 @@ mod tests {
         let path = std::env::temp_dir().join("ixtr_zone_test.txt");
         let mut f = std::fs::File::create(&path).unwrap();
         write!(f, "$ORIGIN example.com.\n$TTL 60\n@ IN A 1.2.3.4\n").unwrap();
-        let zone = ZoneFile::from_file(&path).unwrap();
+        let zone = ZoneFile::from_file(&path, None).unwrap();
         assert_eq!(zone.records.len(), 1);
         std::fs::remove_file(&path).ok();
     }

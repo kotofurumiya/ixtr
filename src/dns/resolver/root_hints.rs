@@ -12,7 +12,7 @@ use std::time::Duration;
 use rand::seq::SliceRandom;
 use tokio::sync::watch;
 
-use crate::dns::dns_message::{DnsMessage, RecordType, ResponseCode};
+use crate::dns::dns_message::{DnsMessage, Domain, RecordType, ResponseCode};
 use crate::dns::zone::ZoneFile;
 use crate::utils::backoff::ExponentialBackoff;
 use crate::utils::logger::{LogLevel, LogRecord, Logger};
@@ -76,10 +76,13 @@ impl RootHintStore {
     /// Pass a path like `/etc/named.root` or a URL like
     /// `https://www.internic.net/domain/named.root`.
     pub async fn load(&self, source: &str) -> Result<(), RootHintError> {
+        // The published hints file (named.root) has no $ORIGIN line; its
+        // names are all absolute, and the root is the only sensible origin.
+        let origin = Some(Domain::new("."));
         let zone = if source.starts_with("http://") || source.starts_with("https://") {
-            ZoneFile::from_url(source).await?
+            ZoneFile::from_url(source, origin).await?
         } else {
-            ZoneFile::from_file(source)?
+            ZoneFile::from_file(source, origin)?
         };
 
         let addrs = extract_addrs(&zone);
@@ -355,6 +358,26 @@ mod tests {
             addrs[0],
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 41, 0, 4)), 53)
         );
+    }
+
+    /// The layout of https://www.internic.net/domain/named.root: comments,
+    /// no `$ORIGIN` or `$TTL`, absolute names, and no class field.
+    #[tokio::test]
+    async fn load_accepts_the_published_hints_layout() {
+        let path = write_temp_zone(
+            "ixtr_test_published_named.root",
+            ";       This file holds the information on root name servers\n\
+             ;\n\
+             .                        3600000      NS    A.ROOT-SERVERS.NET.\n\
+             A.ROOT-SERVERS.NET.      3600000      A     198.41.0.4\n\
+             A.ROOT-SERVERS.NET.      3600000      AAAA  2001:503:ba3e::2:30\n\
+             ; End of file\n",
+        );
+
+        let store = RootHintStore::new();
+        store.load(path.to_str().unwrap()).await.unwrap();
+
+        assert_eq!(store.addrs().len(), 2);
     }
 
     #[tokio::test]
