@@ -862,7 +862,7 @@ mod tests {
 
         p.process_query(&[0xAB], Transport::Udp, &peer()).await;
 
-        registry.join().await;
+        registry.shutdown();
         let snapshot = p.ctx.metrics.as_ref().unwrap().snapshot();
 
         let dropped = snapshot
@@ -901,7 +901,7 @@ mod tests {
             panic!("expected a response");
         };
 
-        registry.join().await;
+        registry.shutdown();
         let snapshot = p.ctx.metrics.as_ref().unwrap().snapshot();
 
         let qtype_count = snapshot
@@ -1006,7 +1006,7 @@ mod tests {
         let query = build_query(0x1234, domain);
         p.wire_fastpath(&query).expect("expected fastpath hit");
 
-        registry.join().await;
+        registry.shutdown();
         let snapshot = p.ctx.metrics.as_ref().unwrap().snapshot();
 
         let query_count = snapshot
@@ -1413,7 +1413,7 @@ mod tests {
         let query = build_query(0x0001, domain);
         p.process_query(&query, Transport::Udp, &peer()).await;
 
-        registry.join().await;
+        registry.shutdown();
         let snapshot = p.ctx.metrics.as_ref().unwrap().snapshot();
 
         let validation_count = snapshot
