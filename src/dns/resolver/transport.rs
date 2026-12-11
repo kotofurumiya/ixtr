@@ -1,13 +1,17 @@
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
-use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::dns::dns_message::wire::{RawDnsWire, ReplyMatch};
+
+mod socket_pool;
+
+pub use socket_pool::{FreshSockets, RetiringPool, RetiringPoolConfig, SocketPool, UpstreamSocket};
 
 /// Time to wait for an upstream reply when no other timeout is configured.
 pub(crate) const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
@@ -18,21 +22,22 @@ const MAX_BUF_SIZE: usize = 65535;
 
 /// Low-level DNS wire transport: UDP with TCP fallback.
 ///
-/// Every exchange opens its own socket and closes it when the exchange ends.
-/// Each UDP query therefore leaves from a source port the OS picked for that
-/// query alone, which an off-path attacker has to guess along with the
-/// transaction ID to forge a reply (RFC 5452 §9.2).
-#[derive(Clone, Copy)]
+/// UDP queries leave from sockets lent by a [`SocketPool`], which decides how
+/// hard the source port is to predict (RFC 5452 §9.2). The default is a
+/// [`RetiringPool`]. Clones share the pool.
+#[derive(Clone)]
 pub struct DnsTransport {
     /// How long one exchange waits for each upstream reply, and for each step
     /// of a TCP exchange.
     pub(crate) timeout: Duration,
+    sockets: Arc<dyn SocketPool>,
 }
 
 impl Default for DnsTransport {
     fn default() -> Self {
         Self {
             timeout: DEFAULT_UPSTREAM_TIMEOUT,
+            sockets: Arc::new(RetiringPool::new(RetiringPoolConfig::default())),
         }
     }
 }
@@ -40,7 +45,15 @@ impl Default for DnsTransport {
 impl DnsTransport {
     /// Sets how long one exchange waits for each upstream reply.
     pub fn with_timeout(self, timeout: Duration) -> Self {
-        Self { timeout }
+        Self { timeout, ..self }
+    }
+
+    /// Sends UDP queries from sockets lent by `pool`.
+    pub fn with_socket_pool(self, pool: impl SocketPool + 'static) -> Self {
+        Self {
+            sockets: Arc::new(pool),
+            ..self
+        }
     }
 
     /// Sends `request` to `target` and returns the DNS response wire bytes.
@@ -67,20 +80,20 @@ impl DnsTransport {
         let mut fwd_req = request.to_vec();
         fwd_req[0..2].copy_from_slice(&fwd_txid);
 
-        let sock = UdpSocket::from_std(Self::bind_socket(target)?)?;
-        // connect() makes the kernel drop datagrams from any other address.
-        sock.connect(target).await?;
+        let socket = self.sockets.take(target)?;
+        let sock = &socket.sock;
 
         sock.send(&fwd_req).await?;
-        let buf = Self::recv_reply(&sock, INITIAL_BUF_SIZE, &fwd_req, self.timeout).await?;
+        let buf = Self::recv_reply(sock, INITIAL_BUF_SIZE, &fwd_req, self.timeout).await?;
 
         // Buffer completely filled: possible OS truncation; resend for full response.
         let buf = if buf.len() == INITIAL_BUF_SIZE {
             sock.send(&fwd_req).await?;
-            Self::recv_reply(&sock, MAX_BUF_SIZE, &fwd_req, self.timeout).await?
+            Self::recv_reply(sock, MAX_BUF_SIZE, &fwd_req, self.timeout).await?
         } else {
             buf
         };
+        self.sockets.give_back(socket, target);
 
         let mut wire = RawDnsWire::from(buf);
         wire.verify_reply_and_restore_transaction_id(&fwd_req, &orig_txid)?;
@@ -205,30 +218,6 @@ impl DnsTransport {
         wire.verify_reply_and_restore_transaction_id(&fwd_req, orig_txid)?;
         Ok(wire.into_bytes())
     }
-
-    /// Binds a non-blocking UDP socket to an ephemeral port that no other
-    /// socket holds.
-    ///
-    /// The socket deliberately goes without `SO_REUSEPORT`: on Linux an
-    /// ephemeral bind with it may share a port with another such socket, which
-    /// splits replies between them and narrows source port randomization
-    /// (RFC 5452 §9.2).
-    fn bind_socket(target: SocketAddr) -> io::Result<std::net::UdpSocket> {
-        let domain = if target.is_ipv4() {
-            Domain::IPV4
-        } else {
-            Domain::IPV6
-        };
-        let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-        sock.set_nonblocking(true)?;
-        let bind_addr: SocketAddr = if target.is_ipv4() {
-            "0.0.0.0:0".parse().unwrap()
-        } else {
-            "[::]:0".parse().unwrap()
-        };
-        sock.bind(&bind_addr.into())?;
-        Ok(sock.into())
-    }
 }
 
 #[cfg(test)]
@@ -298,10 +287,11 @@ mod tests {
         assert_eq!(resp.last(), Some(&2), "the matching reply is accepted");
     }
 
-    // Each exchange must leave from a port picked for it alone (RFC 5452
-    // §9.2). Sequential exchanges are the case a reused socket would reveal:
-    // they would all share its port. The OS may hand out a freed port again,
-    // so the test only requires that the ports are not all the same.
+    // Queries draw their sockets from many open ones (RFC 5452 §9.2). Until
+    // the pool holds that many, each exchange opens a socket of its own, so
+    // sequential exchanges must not all share one port. The OS may hand out
+    // a freed port again, so the test only requires that the ports differ
+    // at least once.
     #[tokio::test]
     async fn sequential_exchanges_leave_from_fresh_source_ports() {
         const EXCHANGES: usize = 4;

@@ -8,7 +8,9 @@ use crate::apiserver::api_server::{ApiServer, ApiServerOpts};
 use crate::config::server_config::{IxtrServerConfig, ResolverMode};
 use crate::dns::dnssec::trust_anchor::root_trust_anchors;
 use crate::dns::dnssec::{DnssecValidator, StandardDnssecValidator};
-use crate::dns::resolver::{DnsTransport, IterativeResolver, Resolver, RootHintStore};
+use crate::dns::resolver::{
+    DnsTransport, IterativeResolver, Resolver, RetiringPoolConfig, RootHintStore,
+};
 use crate::server::context::AppContext;
 use crate::server::dns_metrics::{
     self, DNS_CACHE_ENTRIES, DNS_CACHE_INSERT_REJECTED, DNS_RECORD_COUNT, DNS_ZONE_COUNT,
@@ -16,6 +18,7 @@ use crate::server::dns_metrics::{
 use crate::server::dns_server::{IxtrServer, IxtrServerOpts};
 use crate::server::store::{DnsStore, DnsStoreMemory};
 use crate::server::zone_registry::ZoneRegistry;
+use crate::utils::fd_limit;
 use crate::utils::logger::{AsyncLogger, ComponentLogger, JsonLogger, LogLevel, LogRecord, Logger};
 use crate::utils::metrics::MetricsRegistry;
 use crate::utils::time::{Clock, RealClock};
@@ -42,6 +45,32 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             "IXTR_RESOLVER_MODE=iterative requires IXTR_RESOLVER_ROOT_HINTS_PATH to be set",
         ));
         std::process::exit(1);
+    }
+
+    // A UDP query in flight may hold an upstream socket, a TCP connection
+    // may hold one more besides its own, and the upstream socket pool of the
+    // resolver keeps sockets open while idle. The margin covers listeners, log output and
+    // the API server.
+    let open_files_needed = config.udp.concurrent_max
+        + config.tcp.max_connections * 2
+        + RetiringPoolConfig::default().max_idle()
+        + 64;
+    match fd_limit::raise_open_files_limit() {
+        Ok(Some(limit)) if limit < open_files_needed as u64 => {
+            bootstrap_logger.log(LogRecord::new(
+                LogLevel::Warn,
+                format!(
+                    "open file limit is {limit}, below the {open_files_needed} the configuration may need; raise the hard limit (e.g. ulimit -Hn or LimitNOFILE=) to avoid failed queries under load"
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => {
+            bootstrap_logger.log(LogRecord::new(
+                LogLevel::Warn,
+                format!("could not raise the open file limit: {e}"),
+            ));
+        }
     }
 
     // Build the tokio runtime early so we can load root hints asynchronously before
