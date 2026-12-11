@@ -330,11 +330,13 @@ impl IterativeResolver {
                     return restore_client_txid(raw, orig_request);
                 }
                 Classification::Cname(target) => {
-                    // Collect CNAME records before recursing; msg is consumed by this arm.
-                    let cname_records: Vec<DnsResourceRecord> = msg
+                    // The redirection and its signatures belong to this zone,
+                    // while the target's records come from the recursive call.
+                    // A validator needs both to judge each step in its own zone.
+                    let alias_records: Vec<DnsResourceRecord> = msg
                         .answers
                         .iter()
-                        .filter(|rr| rr.record_type == RecordType::CNAME)
+                        .filter(|rr| is_alias_record(rr))
                         .cloned()
                         .collect();
 
@@ -346,7 +348,7 @@ impl IterativeResolver {
                     return Ok(synthesize_cname_response(
                         qname,
                         qtype,
-                        cname_records,
+                        alias_records,
                         &target_wire,
                         orig_request,
                     )
@@ -774,25 +776,39 @@ fn restore_client_txid(
     Ok(response)
 }
 
-/// Builds a combined response with CNAME chain records prepended to the target's answers.
+/// Reports whether `rr` redirects a name, or is the RRSIG over such a
+/// redirection: the records one hop of a CNAME chain contributes to the answer.
+fn is_alias_record(rr: &DnsResourceRecord) -> bool {
+    let is_alias = |rtype: RecordType| matches!(rtype, RecordType::CNAME | RecordType::DNAME);
+    match rr.record_type {
+        // RFC 4034 §3.1: an RRSIG's rdata opens with the type it covers.
+        RecordType::RRSIG => rr
+            .rdata
+            .first_chunk::<2>()
+            .is_some_and(|covered| is_alias(RecordType::from_u16(u16::from_be_bytes(*covered)))),
+        rtype => is_alias(rtype),
+    }
+}
+
+/// Answers the client's `qname`/`qtype` question with `alias_records`, one
+/// hop's redirection and its signatures, ahead of the answer the redirection
+/// led to in `target_wire`.
 ///
-/// The synthesized message has question=qname/qtype (the original client question),
-/// authority and additional sections are cleared. Returns None if target_wire cannot
-/// be parsed, so the caller can fall back to returning the raw target response.
-///
-/// Multi-hop chains are handled naturally: if the recursive call already synthesized
-/// inner hops, target_msg.answers already contains [CNAME alias->target, A ...], and
-/// this function prepends the current hop's CNAME to produce a complete chain.
+/// The authority section of `target_wire` is kept, because it holds the denial
+/// proof when the chain ends at a name without the data; the additional
+/// section is dropped. A `target_wire` that is itself a synthesized chain
+/// yields the whole chain in order. Returns `None` if `target_wire` cannot be
+/// parsed.
 fn synthesize_cname_response(
     qname: &str,
     qtype: RecordType,
-    cname_records: Vec<DnsResourceRecord>,
+    alias_records: Vec<DnsResourceRecord>,
     target_wire: &[u8],
     orig_request: &[u8],
 ) -> Option<Vec<u8>> {
     let target_msg = DnsMessage::from_bytes(target_wire).ok()?;
 
-    let mut answers = cname_records;
+    let mut answers = alias_records;
     answers.extend(target_msg.answers);
 
     let qname_domain = Domain::new(qname);
@@ -808,12 +824,13 @@ fn synthesize_cname_response(
     header.response_code = target_msg.header.response_code;
     header.question_count = 1;
     header.answer_count = answers.len() as u16;
+    header.authority_count = target_msg.authority.len() as u16;
 
     let synthesized = DnsMessage {
         header,
         questions: vec![question],
         answers,
-        authority: vec![],
+        authority: target_msg.authority,
         additional: vec![],
     };
 
@@ -1054,6 +1071,29 @@ mod tests {
         assert!(
             matches!(classify(&msg, RecordType::A), Classification::Referral(z) if z == "example.com")
         );
+    }
+
+    #[test]
+    fn alias_records_include_their_signatures_only() {
+        let rrsig = |covered: RecordType| {
+            let mut rdata = covered.to_bytes().to_vec();
+            rdata.extend_from_slice(&[0; 16]);
+            DnsResourceRecord::new(
+                Domain::new("www.example.com"),
+                RecordType::RRSIG,
+                RecordClass::IN,
+                300,
+                rdata,
+            )
+        };
+        assert!(is_alias_record(&cname_rr(
+            "www.example.com",
+            "cdn.example.net"
+        )));
+        assert!(is_alias_record(&rrsig(RecordType::CNAME)));
+        assert!(is_alias_record(&rrsig(RecordType::DNAME)));
+        assert!(!is_alias_record(&rrsig(RecordType::A)));
+        assert!(!is_alias_record(&a_rr("www.example.com", [192, 0, 2, 1])));
     }
 
     #[test]
