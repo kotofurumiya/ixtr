@@ -110,6 +110,24 @@ pub enum HealthCheckProbe {
     },
 }
 
+/// Shortest accepted interval between two runs of one health check probe.
+///
+/// The probe loop sleeps `interval_ms` after each run, so without a floor an
+/// interval of zero would probe the target back to back for as long as the
+/// instance stays registered. 100 ms still allows sub-second failover.
+pub const MIN_PROBE_INTERVAL_MS: u32 = 100;
+
+/// Deserializes a probe interval, rejecting values below [`MIN_PROBE_INTERVAL_MS`].
+fn probe_interval<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let interval = u32::deserialize(deserializer)?;
+    if interval < MIN_PROBE_INTERVAL_MS {
+        return Err(serde::de::Error::custom(format!(
+            "interval_ms {interval} is below the minimum of {MIN_PROBE_INTERVAL_MS}"
+        )));
+    }
+    Ok(interval)
+}
+
 /// Configuration for a server-initiated (pull) health check probe.
 ///
 /// When present on a service registration, ixtr will periodically probe the
@@ -117,6 +135,7 @@ pub enum HealthCheckProbe {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HealthCheckConfig {
     pub probe: HealthCheckProbe,
+    #[serde(deserialize_with = "probe_interval")]
     pub interval_ms: u32,
     pub timeout_ms: u32,
 }
@@ -209,5 +228,30 @@ mod tests {
 
         let json = r#"{"ttl_server_secs":60,"ttl_client_secs":30}"#;
         assert!(serde_json::from_str::<RegisterInstanceBody>(json).is_ok());
+    }
+
+    fn health_check_json(interval_ms: u32) -> String {
+        format!(
+            r#"{{"probe":{{"type":"tcp","host":"127.0.0.1","port":80}},"interval_ms":{interval_ms},"timeout_ms":50}}"#
+        )
+    }
+
+    #[test]
+    fn health_check_accepts_the_minimum_interval() {
+        let config: HealthCheckConfig =
+            serde_json::from_str(&health_check_json(MIN_PROBE_INTERVAL_MS)).unwrap();
+        assert_eq!(config.interval_ms, MIN_PROBE_INTERVAL_MS);
+    }
+
+    #[test]
+    fn health_check_rejects_an_interval_below_the_minimum() {
+        for interval in [0, MIN_PROBE_INTERVAL_MS - 1] {
+            let err = serde_json::from_str::<HealthCheckConfig>(&health_check_json(interval))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("below the minimum"),
+                "interval {interval}: {err}"
+            );
+        }
     }
 }

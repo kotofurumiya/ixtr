@@ -260,3 +260,37 @@ async fn register_zone_conflict_returns_409() {
         "registration must fail when a zone record already exists for the same domain"
     );
 }
+
+/// A probe interval below the floor is refused at registration, so no probe
+/// task is ever started for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn register_rejects_probe_interval_below_the_minimum() {
+    let srv = helpers::spawn().await;
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "http://{}/api/v1/zones/example.test/services/fast/instances/i1",
+            srv.addr
+        ))
+        .bearer_auth(helpers::TEST_API_KEY)
+        .json(&serde_json::json!({
+            "ttl_server_secs": 60,
+            "ttl_client_secs": 30,
+            "ip": "10.0.0.1",
+            "health_check_liveness": {
+                "probe": {"type": "tcp", "host": "127.0.0.1", "port": 1},
+                "interval_ms": 0,
+                "timeout_ms": 50
+            }
+        }))
+        .send()
+        .await
+        .expect("register request failed");
+
+    assert_eq!(resp.status(), 422);
+    assert!(
+        srv.service_registry
+            .get_instance("fast.example.test", "i1")
+            .is_none(),
+        "a rejected registration must not create an instance"
+    );
+}

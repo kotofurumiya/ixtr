@@ -214,7 +214,7 @@ async fn instance_with_readiness_check_is_gated_until_probe_succeeds() {
             "ip": "10.0.9.1",
             "health_check_readiness": {
                 "probe": {"type": "tcp", "host": "127.0.0.1", "port": 1},
-                "interval_ms": 30,
+                "interval_ms": 100,
                 "timeout_ms": 200
             }
         }))
@@ -237,7 +237,7 @@ async fn instance_with_readiness_check_is_gated_until_probe_succeeds() {
         "instance with an unconfirmed readiness probe must not resolve"
     );
 
-    // Flip the probe to healthy; the next probe tick (<=30ms + jitter) must pick
+    // Flip the probe to healthy; the next probe tick (<=100ms + jitter) must pick
     // it up and resync the DNS-visible record set.
     healthy.store(true, std::sync::atomic::Ordering::SeqCst);
 

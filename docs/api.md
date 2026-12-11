@@ -509,7 +509,7 @@ Both routes take the same request body, shown in the minimal and full examples a
 | Field | Type | Description |
 |---|---|---|
 | `probe` | object | Probe target (see probe types below) |
-| `interval_ms` | `u32` | How often to run the probe (milliseconds) |
+| `interval_ms` | `u32` | How often to run the probe (milliseconds). Values below `100` are rejected with `422` |
 | `timeout_ms` | `u32` | Probe timeout (milliseconds) |
 
 **Probe types** (`probe.type`):
