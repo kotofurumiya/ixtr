@@ -409,6 +409,9 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
         // Patch TXID, RA, and AD bits on a copy of the cached bytes and return directly.
         let mut patched = RawDnsWire::from_bytes(cached_bytes.to_vec());
         patched.set_transaction_id(u16::from_be_bytes([raw[0], raw[1]]));
+        if let Some(qname) = RawDnsWire::question_name(raw) {
+            patched.set_question_name(qname);
+        }
         patched.set_recursion_available(self.handler.has_resolver());
         patched.set_authentic_data(state == ValidationState::Secure);
         // RFC 1035 §3.2.1: a repeat cache hit must show the client how much of the

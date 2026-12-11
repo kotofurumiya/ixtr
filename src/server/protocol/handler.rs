@@ -374,6 +374,9 @@ impl<R: Resolve> QueryHandler<R> {
         // elapsed since this response was cached, rather than the full value every time.
         w.decrement_ttls(elapsed_secs);
         w.set_transaction_id(request.header.id);
+        if let Some(question) = request.questions.first() {
+            w.set_question_name(&question.name.to_qname_full());
+        }
         w.set_recursion_available(has_resolver);
         // Mirror RD from the client request (RFC 1035 §4.1.1). The cached wire retains the
         // RD bit of the query that originally filled the cache, which may differ from this
