@@ -26,15 +26,18 @@
 //!   poisoned data.
 //! - An upstream response with the correct question section is cached and served
 //!   to subsequent clients.
-//! - `ForwardingResolver` rejects a UDP datagram that carries the pending TXID
-//!   but is not a reply to the query: QR clear, another OPCODE, or another
-//!   question (RFC 5452 §3 lists the question section among the fields a
-//!   reply must match).
+//! - `ForwardingResolver` matches each UDP datagram that carries the pending
+//!   TXID against the query (RFC 5452 §9.1). A datagram that is not a reply
+//!   (QR clear, another OPCODE, another question) is discarded, and the wait
+//!   continues for the real reply, so a forged datagram cannot fail the query.
+//! - A failure reply without a question cannot be matched to the query, so it
+//!   is used only when no reply echoing the question arrives in time.
 
 use super::super::helpers;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ixtr::dns::dns_message::{DnsMessage, RecordType, ResponseCode};
 use ixtr::dns::resolver::{FakeResolver, ForwardingResolver, Resolve};
@@ -109,71 +112,160 @@ async fn rfc5452_correct_response_accepted_and_cached() {
     );
 }
 
-/// Spawns a UDP upstream that answers each query with the query's own bytes,
-/// QR set, then passed through `tamper`.
-async fn spawn_tampering_upstream(tamper: fn(&mut Vec<u8>)) -> SocketAddr {
+/// Spawns a UDP upstream that answers each query with every datagram
+/// `replies` builds from it, in order. Loopback delivers them in that order on
+/// the platforms these tests run on.
+async fn spawn_upstream(replies: fn(&[u8]) -> Vec<Vec<u8>>) -> SocketAddr {
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = sock.local_addr().unwrap();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 512];
         while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
-            let mut reply = buf[..n].to_vec();
-            reply[2] |= 0x80;
-            tamper(&mut reply);
-            let _ = sock.send_to(&reply, peer).await;
+            for reply in replies(&buf[..n]) {
+                let _ = sock.send_to(&reply, peer).await;
+            }
         }
     });
     addr
 }
 
-async fn forward_through(upstream: SocketAddr, qname: &str) -> bool {
-    let resolver = ForwardingResolver::new(vec![upstream], 1, usize::MAX, 1);
-    let query = DnsMessage::query(1, qname, RecordType::A).to_bytes();
-    resolver.forward(&query).await.is_ok()
+/// The genuine reply: the query's own bytes with QR set.
+fn echo(query: &[u8]) -> Vec<u8> {
+    let mut reply = query.to_vec();
+    reply[2] |= 0x80;
+    reply
 }
 
-/// Spec: RFC 1035 §4.1.1, RFC 5452 §3: a reply must have QR set and match the query.
+/// `echo(query)` passed through `tamper`, as an off-path attacker who guessed
+/// the TXID might send it.
+fn forged(query: &[u8], tamper: fn(&mut [u8])) -> Vec<u8> {
+    let mut reply = echo(query);
+    tamper(&mut reply);
+    reply
+}
+
+/// A SERVFAIL reply to `query` with the question section left out.
+fn servfail_without_question(query: &[u8]) -> Vec<u8> {
+    let mut reply = echo(&query[..12]);
+    reply[3] = (reply[3] & 0xF0) | u8::from(ResponseCode::ServerFailure);
+    reply[5] = 0;
+    reply
+}
+
+fn set_qr_clear(r: &mut [u8]) {
+    r[2] &= 0x7F;
+}
+
+fn set_other_opcode(r: &mut [u8]) {
+    r[2] |= 9 << 3;
+}
+
+/// Replaces the first QNAME byte; the first label of the name starts at byte 13.
+fn set_other_qname(r: &mut [u8]) {
+    r[13] = b'x';
+}
+
+fn set_other_qclass(r: &mut [u8]) {
+    let qclass_low = r.len() - 1;
+    r[qclass_low] = 3;
+}
+
+/// Forwards an A query for `qname` to `upstream` alone and returns the reply
+/// the resolver settles on, with its TXID restored to the caller's.
+async fn forward_through(upstream: SocketAddr, qname: &str) -> Option<Vec<u8>> {
+    let resolver = ForwardingResolver::new(vec![upstream], 1, usize::MAX, 1)
+        .with_upstream_timeout(Duration::from_millis(300));
+    let query = DnsMessage::query(1, qname, RecordType::A).to_bytes();
+    resolver.forward(&query).await.ok()
+}
+
+fn expected_echo(qname: &str) -> Vec<u8> {
+    echo(&DnsMessage::query(1, qname, RecordType::A).to_bytes())
+}
+
+/// Spec: RFC 5452 §9.1: a reply must match the query's ID, name, class and type.
 /// Verifies:
-/// - An untampered echo with QR set is accepted, so the rejections below come
+/// - An untampered echo with QR set is accepted, so the outcomes below come
 ///   from the tampered field alone.
 #[tokio::test]
 async fn rfc5452_matching_reply_is_accepted() {
-    let upstream = spawn_tampering_upstream(|_| {}).await;
-    assert!(forward_through(upstream, "match.test").await);
+    let upstream = spawn_upstream(|q| vec![echo(q)]).await;
+    assert_eq!(
+        forward_through(upstream, "match.test").await,
+        Some(expected_echo("match.test"))
+    );
 }
 
-/// Spec: RFC 1035 §4.1.1: QR distinguishes a response from a query.
+/// Spec: RFC 5452 §9.1: a reply that does not match the query MUST be
+/// considered invalid. RFC 1035 §4.1.1: QR marks a response, and the OPCODE is
+/// copied into it.
 /// Verifies:
-/// - A datagram with the pending TXID and QR clear fails the exchange.
+/// - Datagrams with the pending TXID but QR clear, another OPCODE, another
+///   QNAME or another QCLASS are each discarded, and the genuine reply that
+///   follows is accepted.
 #[tokio::test]
-async fn rfc5452_reply_with_qr_clear_is_rejected() {
-    let upstream = spawn_tampering_upstream(|r| r[2] &= 0x7F).await;
-    assert!(!forward_through(upstream, "qr.test").await);
-}
-
-/// Spec: RFC 1035 §4.1.1: the OPCODE is copied into the response.
-/// Verifies:
-/// - A reply whose OPCODE differs from the query's fails the exchange.
-#[tokio::test]
-async fn rfc5452_reply_with_other_opcode_is_rejected() {
-    let upstream = spawn_tampering_upstream(|r| r[2] |= 9 << 3).await;
-    assert!(!forward_through(upstream, "opcode.test").await);
-}
-
-/// Spec: RFC 5452 §3: the question section of a reply must match the query.
-/// Verifies:
-/// - A reply naming another QNAME fails the exchange.
-/// - A reply carrying another QCLASS fails the exchange.
-#[tokio::test]
-async fn rfc5452_reply_with_other_question_is_rejected() {
-    // The first label of "qname.test" starts at byte 13.
-    let upstream = spawn_tampering_upstream(|r| r[13] = b'x').await;
-    assert!(!forward_through(upstream, "qname.test").await);
-
-    let upstream = spawn_tampering_upstream(|r| {
-        let qclass_low = r.len() - 1;
-        r[qclass_low] = 3;
+async fn rfc5452_forged_reply_does_not_displace_the_real_one() {
+    let upstream = spawn_upstream(|q| {
+        vec![
+            forged(q, set_qr_clear),
+            forged(q, set_other_opcode),
+            forged(q, set_other_qname),
+            forged(q, set_other_qclass),
+            echo(q),
+        ]
     })
     .await;
-    assert!(!forward_through(upstream, "qclass.test").await);
+    assert_eq!(
+        forward_through(upstream, "forged.test").await,
+        Some(expected_echo("forged.test"))
+    );
+}
+
+/// Spec: RFC 5452 §9.1.
+/// Verifies:
+/// - When only datagrams that do not match the query arrive, the query fails
+///   instead of accepting one of them.
+#[tokio::test]
+async fn rfc5452_query_fails_when_no_reply_matches() {
+    let upstream = spawn_upstream(|q| {
+        vec![
+            forged(q, set_qr_clear),
+            forged(q, set_other_opcode),
+            forged(q, set_other_qname),
+            forged(q, set_other_qclass),
+            q[..4].to_vec(),
+        ]
+    })
+    .await;
+    assert_eq!(forward_through(upstream, "nomatch.test").await, None);
+}
+
+/// Spec: RFC 5452 §9.1: a reply without a question cannot be matched to the
+/// query's name, class and type.
+/// Verifies:
+/// - A SERVFAIL without a question, as an attacker who guessed the TXID could
+///   forge, does not displace the genuine reply that follows it.
+#[tokio::test]
+async fn rfc5452_servfail_without_question_does_not_displace_the_real_reply() {
+    let upstream = spawn_upstream(|q| vec![servfail_without_question(q), echo(q)]).await;
+    assert_eq!(
+        forward_through(upstream, "spoofed-fail.test").await,
+        Some(expected_echo("spoofed-fail.test"))
+    );
+}
+
+/// Spec: RFC 5452 §9.1, applied with the leniency real servers need: many
+/// omit the question from failure replies.
+/// Verifies:
+/// - When nothing better arrives, a SERVFAIL without a question is still the
+///   upstream's answer rather than a timeout.
+#[tokio::test]
+async fn rfc5452_servfail_without_question_is_used_when_nothing_better_arrives() {
+    let upstream = spawn_upstream(|q| vec![servfail_without_question(q)]).await;
+    let reply = forward_through(upstream, "real-fail.test")
+        .await
+        .expect("the failure reply is returned");
+    let msg = DnsMessage::from_bytes(&reply).unwrap();
+    assert_eq!(msg.header.response_code, ResponseCode::ServerFailure);
+    assert!(msg.questions.is_empty());
 }

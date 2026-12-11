@@ -202,29 +202,3 @@ async fn cache_hit_ttl_decrements_with_elapsed_time() {
         "cache hit must report the TTL minus elapsed time, not the original TTL"
     );
 }
-
-/// A cache hit repeats the asker's question with its case preserved, not the
-/// spelling of the query that filled the cache (RFC 1035 §2.3.3, RFC 4343 §4).
-/// Resolvers that randomise QNAME case compare the echoed question exactly.
-#[tokio::test]
-async fn cache_hit_echoes_the_asker_spelling_of_the_question() {
-    let fake_resp = DnsMessage::a_response(FIXED_ID, "cased.test", [1, 2, 3, 4], 300).to_bytes();
-    let store = Arc::new(DnsStoreMemory::new());
-    let srv =
-        helpers::spawn_with_resolver(Arc::clone(&store), FakeResolver::instant(fake_resp)).await;
-    let fill = DnsMessage::query(FIXED_ID, "cased.test", RecordType::A).to_bytes();
-    helpers::udp_query(srv.udp_addr, &fill).await;
-
-    let plain = DnsMessage::query(FIXED_ID, "CaSeD.tEsT", RecordType::A).to_bytes();
-    let edns = helpers::build_edns_query(FIXED_ID, "CASED.test", RecordType::A, 1232);
-    let replies = [
-        ("CaSeD.tEsT", helpers::udp_query(srv.udp_addr, &plain).await),
-        ("CASED.test", helpers::udp_query(srv.udp_addr, &edns).await),
-        ("CaSeD.tEsT", helpers::tcp_query(srv.tcp_addr, &plain).await),
-    ];
-    for (asked, reply) in replies {
-        let msg = DnsMessage::from_bytes(&reply).expect("failed to parse cache hit");
-        assert_eq!(msg.answers.len(), 1, "query {asked} must be a cache hit");
-        assert_eq!(msg.questions[0].name.to_string(), asked);
-    }
-}

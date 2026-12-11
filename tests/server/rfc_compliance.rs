@@ -41,10 +41,10 @@
 //! - dnssec_rfc4035_denial_of_existence: NSEC and NSEC3 proofs for NXDOMAIN, NODATA and wildcards (§5.4)
 //!
 //! ### RFC 4343
-//! - dns_rfc4343_case_insensitivity -- case-insensitive name comparison (§2)
+//! - dns_rfc4343_case_insensitivity -- ASCII-only case folding (§3), case preserved on output (§4)
 //!
 //! ### RFC 5452
-//! - dns_rfc5452_forged_answer_resilience  -- question-mismatch anti-poisoning
+//! - dns_rfc5452_forged_answer_resilience  -- reply matching and anti-poisoning (§9.1)
 //! - dns_rfc5452_source_port_randomization -- UDP source port unpredictability (§2.2)
 //!
 //! ### RFC 5936
