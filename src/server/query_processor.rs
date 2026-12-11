@@ -406,11 +406,11 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
             return None;
         }
 
-        // Patch TXID, RA, and AD bits on a copy of the cached bytes and return directly.
+        // Patch TXID, question, RA, and AD bits on a copy of the cached bytes and return directly.
         let mut patched = RawDnsWire::from_bytes(cached_bytes.to_vec());
         patched.set_transaction_id(u16::from_be_bytes([raw[0], raw[1]]));
-        if let Some(qname) = RawDnsWire::question_name(raw) {
-            patched.set_question_name(qname);
+        if let Some(question) = RawDnsWire::question(raw) {
+            patched.set_question(question);
         }
         patched.set_recursion_available(self.handler.has_resolver());
         patched.set_authentic_data(state == ValidationState::Secure);
@@ -1859,5 +1859,59 @@ mod tests {
             panic!("expected Response");
         };
         assert_nodata(&resp);
+    }
+
+    /// Builds an upstream reply to a CNAME query at `alias`, pointing at `target`.
+    fn cname_upstream_response(alias: &str, target: &str) -> Vec<u8> {
+        let mut reply = DnsMessage::query(0, alias, RecordType::CNAME);
+        reply.header.query_response = true;
+        reply.header.answer_count = 1;
+        reply.answers.push(DnsResourceRecord::new(
+            Domain::new(alias),
+            RecordType::CNAME,
+            RecordClass::IN,
+            300,
+            Domain::new(target).to_qname_full(),
+        ));
+        reply.to_bytes()
+    }
+
+    /// A cached CNAME also answers other types at its owner name, and the reply
+    /// must still repeat the asker's question rather than the CNAME query that
+    /// filled the cache (RFC 1035 §4.1.1).
+    #[tokio::test]
+    async fn cached_cname_reply_echoes_the_asker_question() {
+        let alias = "www.example.com";
+        let p = make_processor_with_resolver_and_validator(
+            cname_upstream_response(alias, "target.example.net"),
+            Arc::new(NoopDnssecValidator),
+        );
+        let cname_query = DnsMessage::query(1, alias, RecordType::CNAME).to_bytes();
+        p.process_query(&cname_query, Transport::Udp, &peer()).await;
+
+        for qtype in [RecordType::DS, RecordType::TXT] {
+            let query = DnsMessage::query(2, "WWW.example.com", qtype).to_bytes();
+
+            let QueryResult::Response(resp) =
+                p.process_query(&query, Transport::Udp, &peer()).await
+            else {
+                panic!("expected Response for {qtype:?}");
+            };
+            assert_eq!(
+                RawDnsWire::question(&resp),
+                RawDnsWire::question(&query),
+                "full path must echo the {qtype:?} question"
+            );
+            assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1);
+
+            let resp = p
+                .wire_fastpath(&query)
+                .expect("expected fastpath hit on the cached CNAME");
+            assert_eq!(
+                RawDnsWire::question(&resp),
+                RawDnsWire::question(&query),
+                "fastpath must echo the {qtype:?} question"
+            );
+        }
     }
 }
