@@ -63,7 +63,6 @@
 //! - `try_wire_fastpath` is transport-agnostic and works for QUIC 0-RTT paths: call it
 //!   before dispatching to a task to serve cached hits without allocation overhead.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -80,11 +79,9 @@ use crate::server::transport::delegate::{
     TcpReadError, TcpReader, TcpWriter, UdpReceiver, UdpSender,
 };
 use crate::server::transport::tcp::{TcpAcceptor, TcpConnection};
-use crate::server::transport::udp::{UdpSendHandle, UdpTransport};
+use crate::server::transport::udp::UdpTransport;
 use crate::utils::logger::{LogLevel, LogRecord};
 use crate::utils::time::Clock;
-
-type UdpSendItem = (Vec<u8>, SocketAddr);
 
 const SHUTDOWN_POLL_MS: u64 = 100;
 
@@ -121,11 +118,11 @@ pub trait DnsListener {
 /// UDP transport listener.
 ///
 /// Receives datagrams, applies rate limiting, and delegates query processing
-/// to the embedded processor. Responses are forwarded to a shared send worker
-/// via `send_txs` to avoid blocking the receive loop.
+/// to the embedded processor. Replies go out on the socket the query came in
+/// on, from the task that produced them.
 ///
-/// Fastpath hits are answered inline: they never wait, and spawning a task
-/// for each costs more than it saves. Every other query may wait on an
+/// Fastpath hits are answered inline: they never wait on an upstream, and
+/// spawning a task for each costs more than it saves. Every other query may wait on an
 /// upstream, so it runs in its own task; otherwise one slow or unresponsive
 /// upstream would hold up every query behind it on this socket, cache hits
 /// included. `in_flight` bounds those tasks, and a query that finds no
@@ -134,7 +131,6 @@ pub struct UdpServer<C: Clock = crate::utils::time::RealClock> {
     pub(crate) processor: Arc<dyn AnyQueryProcessor>,
     pub(crate) transport: UdpTransport,
     pub(crate) rate_limiter: Arc<RateLimiter<C>>,
-    pub(crate) send_txs: Arc<Vec<mpsc::UnboundedSender<UdpSendItem>>>,
     pub(crate) in_flight: Arc<Semaphore>,
     pub(crate) ctx: Arc<AppContext>,
 }
@@ -145,12 +141,10 @@ impl<C: Clock> DnsListener for UdpServer<C> {
             processor,
             mut transport,
             rate_limiter,
-            send_txs,
             in_flight,
             ctx,
         } = self;
-        let n_senders = send_txs.len();
-        let mut send_idx = 0usize;
+        let sender = transport.sender();
 
         loop {
             tokio::select! {
@@ -192,19 +186,16 @@ impl<C: Clock> DnsListener for UdpServer<C> {
                         if verdict == RateVerdict::Slip
                             && let Some(reply) = RawDnsWire::build_truncated_reply(&datagram.data)
                         {
-                            let idx = send_idx % n_senders;
-                            send_idx = send_idx.wrapping_add(1);
-                            let _ = send_txs[idx].send((reply.into_bytes(), peer));
+                            let _ = sender.send_to(reply.as_ref(), peer).await;
                         }
                         continue;
                     }
 
                     // Fastpath: positive cache hit with ≤ 512 bytes and no EDNS.
-                    // Patches and sends without any async overhead.
+                    // A UDP send waits only when the socket buffer is full,
+                    // and then holding off further reads is the right backpressure.
                     if let Some(response) = processor.try_wire_fastpath(&datagram.data) {
-                        let idx = send_idx % n_senders;
-                        send_idx = send_idx.wrapping_add(1);
-                        let _ = send_txs[idx].send((response, peer));
+                        let _ = sender.send_to(&response, peer).await;
                         continue;
                     }
 
@@ -219,8 +210,7 @@ impl<C: Clock> DnsListener for UdpServer<C> {
                         continue;
                     };
                     let processor = Arc::clone(&processor);
-                    let tx = send_txs[send_idx % n_senders].clone();
-                    send_idx = send_idx.wrapping_add(1);
+                    let sender = sender.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
                         let req_ctx = RequestContext::from_peer(peer.to_string());
@@ -231,18 +221,11 @@ impl<C: Clock> DnsListener for UdpServer<C> {
                             QueryResult::Response(r) | QueryResult::FormerrResponse(r) => r,
                             QueryResult::Drop => return,
                         };
-                        let _ = tx.send((response, peer));
+                        let _ = sender.send_to(&response, peer).await;
                     });
                 }
             }
         }
-    }
-}
-
-/// Receives UDP response items and delivers each via `send_to`.
-pub async fn udp_send_worker(mut rx: mpsc::UnboundedReceiver<UdpSendItem>, sender: UdpSendHandle) {
-    while let Some((response, peer)) = rx.recv().await {
-        let _ = sender.send_to(&response, peer).await;
     }
 }
 
@@ -485,11 +468,12 @@ mod tests {
     }
 
     /// Starts one UDP listener on a single socket and returns its address.
-    async fn spawn_listener(processor: Arc<StubProcessor>, in_flight: usize) -> SocketAddr {
+    async fn spawn_listener(
+        processor: Arc<StubProcessor>,
+        in_flight: usize,
+    ) -> std::net::SocketAddr {
         let (mut transports, addr) = bind_udp("127.0.0.1:0", 1).await.unwrap();
         let transport = transports.remove(0);
-        let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(udp_send_worker(rx, transport.sender()));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         // Keep the listener running until the test's runtime ends.
         std::mem::forget(shutdown_tx);
@@ -497,7 +481,6 @@ mod tests {
             processor,
             transport,
             rate_limiter: Arc::new(RateLimiter::new(0)),
-            send_txs: Arc::new(vec![tx]),
             in_flight: Arc::new(Semaphore::new(in_flight)),
             ctx: Arc::new(AppContext::new(Arc::new(NoopLogger))),
         };
@@ -505,7 +488,7 @@ mod tests {
         addr
     }
 
-    async fn send(client: &UdpSocket, server: SocketAddr, id: u16, name: &str) {
+    async fn send(client: &UdpSocket, server: std::net::SocketAddr, id: u16, name: &str) {
         let query = DnsMessage::query(id, name, RecordType::A).to_bytes();
         client.send_to(&query, server).await.unwrap();
     }

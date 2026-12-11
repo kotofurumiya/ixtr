@@ -8,9 +8,7 @@ use crate::apiserver::api_server::{ApiServer, ApiServerOpts};
 use crate::config::server_config::{IxtrServerConfig, ResolverMode};
 use crate::dns::dnssec::trust_anchor::root_trust_anchors;
 use crate::dns::dnssec::{DnssecValidator, StandardDnssecValidator};
-use crate::dns::resolver::{
-    DnsTransport, IterativeResolver, Resolver, RetiringPoolConfig, RootHintStore,
-};
+use crate::dns::resolver::{IterativeResolver, Resolver, RootHintStore};
 use crate::server::context::AppContext;
 use crate::server::dns_metrics::{
     self, DNS_CACHE_ENTRIES, DNS_CACHE_INSERT_REJECTED, DNS_RECORD_COUNT, DNS_ZONE_COUNT,
@@ -48,12 +46,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // A UDP query in flight may hold an upstream socket, a TCP connection
-    // may hold one more besides its own, and the upstream socket pool of the
-    // resolver keeps sockets open while idle. The margin covers listeners, log output and
-    // the API server.
+    // may hold one more besides its own, and the upstream socket pool keeps
+    // sockets open while idle. Each UDP thread and each runtime worker keeps
+    // its own idle sockets, per address family. The margin covers listeners,
+    // log output and the API server.
+    let pool = config.resolver.socket_pool(config.udp.worker_threads);
+    let threads_with_idle_sockets = config.udp.worker_threads * 2;
     let open_files_needed = config.udp.concurrent_max
         + config.tcp.max_connections * 2
-        + RetiringPoolConfig::default().max_idle()
+        + pool.max_idle_per_thread() * 2 * threads_with_idle_sockets
         + 64;
     match fd_limit::raise_open_files_limit() {
         Ok(Some(limit)) if limit < open_files_needed as u64 => {
@@ -138,6 +139,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Load root hints and build the iterative resolver if needed. The hint
     // store is kept apart so it can be primed once the shutdown signal exists.
+    // Shared by the iterative resolver and root priming, so both draw from
+    // one socket pool.
+    let upstream_transport = config.resolver.transport(config.udp.worker_threads);
     let (iterative_resolver, root_hints): (Option<Arc<Resolver>>, Option<Arc<RootHintStore>>) =
         if config.resolver.mode == ResolverMode::Iterative {
             let path = config.resolver.root_hints_path.as_deref().unwrap(); // validated above
@@ -159,7 +163,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let resolver = Arc::new(Resolver::Iterative(Box::new(
                 IterativeResolver::default()
                     .with_roots(Arc::clone(&store))
-                    .with_upstream_timeout(config.resolver.upstream_timeout())
+                    .with_transport(upstream_transport.clone())
                     .with_failure_backoff(config.resolver.failure_backoff()),
             )));
             (Some(resolver), Some(store))
@@ -215,7 +219,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Keep the iterative resolver's root servers current (RFC 9609 priming).
     // Resolution starts from the loaded hints while the first priming runs.
     if let Some(store) = root_hints {
-        let transport = DnsTransport::default().with_timeout(config.resolver.upstream_timeout());
+        let transport = upstream_transport.clone();
         let logger = Arc::clone(&dns_logger);
         let rx_priming = shutdown_rx.clone();
         rt.spawn(async move {

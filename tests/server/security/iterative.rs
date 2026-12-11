@@ -17,7 +17,7 @@ use ixtr::dns::dns_message::{
     ResponseCode,
 };
 use ixtr::dns::dnssec::ValidationState;
-use ixtr::dns::resolver::{IterativeResolver, Resolve};
+use ixtr::dns::resolver::{DnsTransport, IterativeResolver, Resolve};
 use ixtr::server::store::{CacheUpdate, DnsStore, DnsStoreMemory, LookupResult};
 
 use super::helpers;
@@ -522,7 +522,7 @@ async fn glueless_ns_address_is_reused_across_queries() {
 
     let resolver = IterativeResolver::default()
         .with_root_hints(vec![addr])
-        .with_upstream_timeout(Duration::from_millis(50));
+        .with_transport(DnsTransport::default().with_timeout(Duration::from_millis(50)));
     for (id, qname) in [(1, "a.target.test"), (2, "b.target.test")] {
         let query = DnsMessage::query(id, qname, RecordType::A).to_bytes();
         let _ = resolver.forward(&query).await;
@@ -644,7 +644,7 @@ async fn glueless_ns_is_looked_up_for_both_address_families() {
 
     let resolver = IterativeResolver::default()
         .with_root_hints(vec![addr])
-        .with_upstream_timeout(Duration::from_millis(50));
+        .with_transport(DnsTransport::default().with_timeout(Duration::from_millis(50)));
     for (id, qname) in [(1, "a.target.test"), (2, "b.target.test")] {
         let query = DnsMessage::query(id, qname, RecordType::A).to_bytes();
         let _ = resolver.forward(&query).await;

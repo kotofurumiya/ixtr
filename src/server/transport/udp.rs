@@ -35,6 +35,19 @@ impl UdpTransport {
         self.sock.local_addr()
     }
 
+    /// Moves the socket from the runtime it was bound on to the runtime of the
+    /// calling task, so that runtime's thread alone drives its I/O.
+    ///
+    /// Fails if a [`UdpSendHandle`] for this socket still exists.
+    pub fn into_current_runtime(self) -> io::Result<Self> {
+        let sock = Arc::try_unwrap(self.sock)
+            .map_err(|_| io::Error::other("UDP socket still has send handles"))?;
+        Ok(Self {
+            sock: Arc::new(UdpSocket::from_std(sock.into_std()?)?),
+            buf: self.buf,
+        })
+    }
+
     /// Returns a cloneable send handle backed by the same socket.
     pub fn sender(&self) -> UdpSendHandle {
         UdpSendHandle {
