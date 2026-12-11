@@ -64,14 +64,46 @@ enum CacheEntry {
     },
 }
 
+/// Bytes charged for one entry on top of its wire messages: the name key,
+/// map slots and the entry itself.
+const ENTRY_OVERHEAD_BYTES: usize = 160;
+
 impl CacheEntry {
-    fn is_expired(&self, now_millis: u64) -> bool {
-        let expires_at = match self {
+    /// When the entry stops answering, in Unix milliseconds, or `None` for
+    /// this server's own records, which never expire.
+    fn expires_at(&self) -> Option<u64> {
+        match self {
             Self::Positive { expires_at, .. }
             | Self::Nxdomain { expires_at, .. }
-            | Self::Nodata { expires_at, .. } => expires_at,
+            | Self::Nodata { expires_at, .. } => *expires_at,
+        }
+    }
+
+    fn is_expired(&self, now_millis: u64) -> bool {
+        self.expires_at().is_some_and(|t| now_millis >= t)
+    }
+
+    /// `true` for an entry that never expires, which eviction leaves alone.
+    fn is_pinned(&self) -> bool {
+        self.expires_at().is_none()
+    }
+
+    /// Bytes this entry counts against the budget; zero for a pinned entry.
+    fn weight(&self) -> usize {
+        if self.is_pinned() {
+            return 0;
+        }
+        let wires = match self {
+            Self::Positive {
+                wire,
+                without_proof,
+                ..
+            } => wire.len() + without_proof.as_ref().map_or(0, |w| w.len()),
+            Self::Nxdomain { wire, .. } | Self::Nodata { wire, .. } => {
+                wire.as_ref().map_or(0, |w| w.len())
+            }
         };
-        expires_at.is_some_and(|t| now_millis >= t)
+        wires + ENTRY_OVERHEAD_BYTES
     }
 
     /// Seconds elapsed since insertion, for entries with a real (non-permanent) TTL.
@@ -190,39 +222,6 @@ pub struct DnsCacheConfig<C: Clock> {
 
 /// RFC 1035 §2.3.4: maximum domain name length is 253 octets (excluding root label).
 const MAX_NAME_BYTES: usize = 253;
-
-/// Bytes charged for one entry on top of its wire messages: the name key,
-/// map slots and the entry itself.
-const ENTRY_OVERHEAD_BYTES: usize = 160;
-
-impl CacheEntry {
-    fn is_pinned(&self) -> bool {
-        match self {
-            Self::Positive { expires_at, .. }
-            | Self::Nxdomain { expires_at, .. }
-            | Self::Nodata { expires_at, .. } => expires_at.is_none(),
-        }
-    }
-
-    /// Bytes this entry counts against the budget; zero for a pinned entry.
-    fn weight(&self) -> usize {
-        if self.is_pinned() {
-            return 0;
-        }
-        let wire_len = |w: &Arc<RawDnsWire>| AsRef::<[u8]>::as_ref(&**w).len();
-        let wires = match self {
-            Self::Positive {
-                wire,
-                without_proof,
-                ..
-            } => wire_len(wire) + without_proof.as_ref().map_or(0, wire_len),
-            Self::Nxdomain { wire, .. } | Self::Nodata { wire, .. } => {
-                wire.as_ref().map_or(0, wire_len)
-            }
-        };
-        wires + ENTRY_OVERHEAD_BYTES
-    }
-}
 
 /// Everything cached for one name.
 ///

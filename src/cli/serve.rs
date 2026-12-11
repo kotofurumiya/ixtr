@@ -47,14 +47,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // A UDP query in flight may hold an upstream socket, a TCP connection
     // may hold one more besides its own, and the upstream socket pool keeps
-    // sockets open while idle. Each UDP thread and each runtime worker keeps
-    // its own idle sockets, per address family. The margin covers listeners,
-    // log output and the API server.
-    let pool = config.resolver.socket_pool(config.udp.worker_threads);
-    let threads_with_idle_sockets = config.udp.worker_threads * 2;
+    // idle sockets on every thread that sends queries: the UDP threads and
+    // the runtime workers serving TCP. The margin covers listeners, log
+    // output and the API server.
+    let query_threads = config.udp.worker_threads * 2;
     let open_files_needed = config.udp.concurrent_max
         + config.tcp.max_connections * 2
-        + pool.max_idle_per_thread() * 2 * threads_with_idle_sockets
+        + config.upstream_socket_pool().max_idle_total(query_threads)
         + 64;
     match fd_limit::raise_open_files_limit() {
         Ok(Some(limit)) if limit < open_files_needed as u64 => {
@@ -141,7 +140,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // store is kept apart so it can be primed once the shutdown signal exists.
     // Shared by the iterative resolver and root priming, so both draw from
     // one socket pool.
-    let upstream_transport = config.resolver.transport(config.udp.worker_threads);
+    let upstream_transport = config.upstream_transport();
     let (iterative_resolver, root_hints): (Option<Arc<Resolver>>, Option<Arc<RootHintStore>>) =
         if config.resolver.mode == ResolverMode::Iterative {
             let path = config.resolver.root_hints_path.as_deref().unwrap(); // validated above

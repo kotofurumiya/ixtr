@@ -11,8 +11,8 @@
 use std::borrow::Borrow;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hash, RandomState};
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Most shards a cache is split into.
 const MAX_SHARDS: usize = 64;
@@ -48,18 +48,45 @@ struct Slot<V> {
     value: V,
     weight: usize,
     referenced: AtomicBool,
-    /// Matches the ring entry that stands for this slot; zero while the slot
-    /// has no weight and so sits outside the ring.
-    seq: u64,
+    /// The ring position that stands for this slot, or `None` while the slot
+    /// weighs nothing and so is never evicted.
+    ticket: Option<u64>,
+}
+
+/// Keys in the order the eviction hand reaches them.
+///
+/// Each position carries a ticket. A slot that is replaced or moved keeps
+/// its old position in the queue, and the ticket tells that stale position
+/// apart from the slot's current one.
+struct Ring<K> {
+    queue: VecDeque<(K, u64)>,
+    next_ticket: u64,
+}
+
+impl<K> Ring<K> {
+    /// Queues `key` behind every other position and returns its ticket.
+    fn push(&mut self, key: K) -> u64 {
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.queue.push_back((key, ticket));
+        ticket
+    }
 }
 
 struct Shard<K, V> {
     map: HashMap<K, Slot<V>>,
-    /// Keys in the order the eviction hand reaches them. An entry whose
-    /// sequence number no longer matches its slot is stale and skipped.
-    ring: VecDeque<(K, u64)>,
+    ring: Ring<K>,
     weight: usize,
-    next_seq: u64,
+}
+
+// Every shard operation leaves the shard consistent at each point where a
+// caller's closure may panic, so a poisoned lock is safe to keep using.
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl<K: Hash + Eq + Clone, V: Weighted> ClockCache<K, V> {
@@ -73,9 +100,11 @@ impl<K: Hash + Eq + Clone, V: Weighted> ClockCache<K, V> {
             .map(|_| {
                 RwLock::new(Shard {
                     map: HashMap::new(),
-                    ring: VecDeque::new(),
+                    ring: Ring {
+                        queue: VecDeque::new(),
+                        next_ticket: 0,
+                    },
                     weight: 0,
-                    next_seq: 1,
                 })
             })
             .collect();
@@ -92,14 +121,14 @@ impl<K: Hash + Eq + Clone, V: Weighted> ClockCache<K, V> {
     /// A `Some` from `read` counts as a hit and protects the entry from the
     /// next pass of the eviction hand; return `None` for a value that should
     /// not count, such as an expired one.
-    pub fn get<Q, R>(&self, key: &Q, read: impl FnOnce(&V) -> Option<R>) -> Option<R>
+    pub fn get<Q, R>(&self, key: &Q, read_value: impl FnOnce(&V) -> Option<R>) -> Option<R>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let shard = self.shard(key).read().unwrap_or_else(|e| e.into_inner());
+        let shard = read(self.shard(key));
         let slot = shard.map.get(key)?;
-        let found = read(&slot.value)?;
+        let found = read_value(&slot.value)?;
         // Skip the store when the flag is already set so that a popular entry
         // does not bounce its cache line between readers.
         if !slot.referenced.load(Ordering::Relaxed) {
@@ -112,7 +141,7 @@ impl<K: Hash + Eq + Clone, V: Weighted> ClockCache<K, V> {
     /// none, and stores whatever it leaves: setting `None` removes the entry.
     /// Evicts other entries afterwards if the shard went over its budget.
     pub fn update<R>(&self, key: K, change: impl FnOnce(&mut Option<V>) -> R) -> R {
-        let mut shard = self.shard(&key).write().unwrap_or_else(|e| e.into_inner());
+        let mut shard = write(self.shard(&key));
         let output = shard.update(key, change);
         let evicted = shard.evict_over(self.shard_budget);
         if evicted > 0 {
@@ -125,28 +154,13 @@ impl<K: Hash + Eq + Clone, V: Weighted> ClockCache<K, V> {
     /// change the value it is given.
     pub fn retain(&self, mut keep: impl FnMut(&K, &mut V) -> bool) {
         for shard in &self.shards {
-            let mut shard = shard.write().unwrap_or_else(|e| e.into_inner());
-            let shard = &mut *shard;
-            let mut weight = 0;
-            shard.map.retain(|key, slot| {
-                if !keep(key, &mut slot.value) {
-                    return false;
-                }
-                slot.weight = slot.value.weight();
-                weight += slot.weight;
-                true
-            });
-            shard.weight = weight;
-            shard.compact_ring();
+            write(shard).retain(&mut keep);
         }
     }
 
     /// Number of entries held.
     pub fn len(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|s| s.read().unwrap_or_else(|e| e.into_inner()).map.len())
-            .sum()
+        self.shards.iter().map(|s| read(s).map.len()).sum()
     }
 
     /// `true` when no entry is held.
@@ -156,10 +170,7 @@ impl<K: Hash + Eq + Clone, V: Weighted> ClockCache<K, V> {
 
     /// Total weight of the entries held.
     pub fn weight(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|s| s.read().unwrap_or_else(|e| e.into_inner()).weight)
-            .sum()
+        self.shards.iter().map(|s| read(s).weight).sum()
     }
 
     /// Number of entries evicted to stay within the budget since creation.
@@ -178,42 +189,48 @@ impl<K: Hash + Eq + Clone, V: Weighted> ClockCache<K, V> {
 
 impl<K: Hash + Eq + Clone, V: Weighted> Shard<K, V> {
     fn update<R>(&mut self, key: K, change: impl FnOnce(&mut Option<V>) -> R) -> R {
-        let (key, old) = match self.map.remove_entry(&key) {
-            Some((key, slot)) => (key, Some(slot)),
-            None => (key, None),
-        };
-        let (mut value, referenced, seq) = match old {
+        // The slot leaves the map while `change` runs, so a panic in it
+        // loses the entry instead of leaving its weight miscounted.
+        let (mut value, referenced, ticket) = match self.map.remove(&key) {
             Some(slot) => {
                 self.weight -= slot.weight;
-                (Some(slot.value), slot.referenced.into_inner(), slot.seq)
+                (Some(slot.value), slot.referenced.into_inner(), slot.ticket)
             }
-            None => (None, false, 0),
+            None => (None, false, None),
         };
         let output = change(&mut value);
         if let Some(value) = value {
-            let weight = value.weight();
             let mut slot = Slot {
+                weight: value.weight(),
                 value,
-                weight,
                 referenced: AtomicBool::new(referenced),
-                seq,
+                ticket,
             };
-            if weight > 0 && seq == 0 {
-                self.enter_ring(&key, &mut slot);
+            if slot.weight > 0 && slot.ticket.is_none() {
+                slot.ticket = Some(self.ring.push(key.clone()));
             }
-            self.weight += weight;
+            self.weight += slot.weight;
             self.map.insert(key, slot);
         }
-        if self.ring.len() > 2 * self.map.len() + 64 {
+        // Replacing and removing entries leaves stale positions behind.
+        if self.ring.queue.len() > 2 * self.map.len() + 64 {
             self.compact_ring();
         }
         output
     }
 
-    fn enter_ring(&mut self, key: &K, slot: &mut Slot<V>) {
-        slot.seq = self.next_seq;
-        self.next_seq += 1;
-        self.ring.push_back((key.clone(), slot.seq));
+    fn retain(&mut self, keep: &mut impl FnMut(&K, &mut V) -> bool) {
+        let Self { map, weight, .. } = self;
+        map.retain(|key, slot| {
+            *weight -= slot.weight;
+            if !keep(key, &mut slot.value) {
+                return false;
+            }
+            slot.weight = slot.value.weight();
+            *weight += slot.weight;
+            true
+        });
+        self.compact_ring();
     }
 
     /// Moves the eviction hand until the shard is within `budget`, and
@@ -221,57 +238,51 @@ impl<K: Hash + Eq + Clone, V: Weighted> Shard<K, V> {
     fn evict_over(&mut self, budget: usize) -> u64 {
         let mut evicted = 0;
         while self.weight > budget {
-            let Some((key, seq)) = self.ring.pop_front() else {
+            let Some((key, ticket)) = self.ring.queue.pop_front() else {
                 break;
             };
-            let Some(slot) = self.map.get_mut(&key).filter(|s| s.seq == seq) else {
+            let Some(slot) = self.map.get_mut(&key) else {
                 continue;
             };
+            if slot.ticket != Some(ticket) {
+                continue;
+            }
             if slot.weight == 0 {
-                slot.seq = 0;
+                slot.ticket = None;
                 continue;
             }
-            if *slot.referenced.get_mut() {
-                *slot.referenced.get_mut() = false;
-                self.ring.push_back((key, seq));
+            if std::mem::take(slot.referenced.get_mut()) {
+                slot.ticket = Some(self.ring.push(key));
                 continue;
             }
+            let nothing_left = slot.value.shed();
             self.weight -= slot.weight;
             evicted += 1;
-            if slot.value.shed() {
+            if nothing_left {
                 self.map.remove(&key);
             } else {
-                slot.weight = slot.value.weight();
-                slot.seq = 0;
-                self.weight += slot.weight;
+                debug_assert_eq!(slot.value.weight(), 0, "shed left weight behind");
+                slot.weight = 0;
+                slot.ticket = None;
             }
         }
         evicted
     }
 
-    /// Drops ring entries that no longer stand for a slot, and gives a ring
-    /// entry to every slot that has weight but lost its place.
+    /// Drops ring positions that no longer stand for a slot, and gives a
+    /// position to every slot that has weight but none.
     fn compact_ring(&mut self) {
-        let map = &mut self.map;
-        self.ring
-            .retain(|(key, seq)| map.get(key).is_some_and(|s| s.seq == *seq && s.weight > 0));
-        for slot in map.values_mut() {
+        let Self { map, ring, .. } = self;
+        ring.queue.retain(|(key, ticket)| {
+            map.get(key)
+                .is_some_and(|s| s.weight > 0 && s.ticket == Some(*ticket))
+        });
+        for (key, slot) in map.iter_mut() {
             if slot.weight == 0 {
-                slot.seq = 0;
+                slot.ticket = None;
+            } else if slot.ticket.is_none() {
+                slot.ticket = Some(ring.push(key.clone()));
             }
-        }
-        let missing: Vec<K> = map
-            .iter()
-            .filter(|(_, s)| s.weight > 0 && s.seq == 0)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in missing {
-            let seq = self.next_seq;
-            self.next_seq += 1;
-            if let Some(slot) = self.map.get_mut(&key) {
-                slot.seq = seq;
-            }
-            self.ring.push_back((key, seq));
         }
     }
 }
@@ -441,6 +452,6 @@ mod tests {
             cache.update(round % 5, |slot| *slot = None);
         }
         let shard = cache.shards[0].read().unwrap();
-        assert!(shard.ring.len() <= 2 * shard.map.len() + 65);
+        assert!(shard.ring.queue.len() <= 2 * shard.map.len() + 65);
     }
 }

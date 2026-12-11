@@ -389,23 +389,6 @@ impl ResolverConfig {
         )
     }
 
-    /// Upstream socket pool tuning for a server whose queries arrive on
-    /// `threads` threads.
-    pub fn socket_pool(&self, threads: usize) -> RetiringPoolConfig {
-        RetiringPoolConfig {
-            threads,
-            ..RetiringPoolConfig::default()
-        }
-    }
-
-    /// Upstream transport for a server whose queries arrive on `threads`
-    /// threads. Clones share one socket pool.
-    pub fn transport(&self, threads: usize) -> DnsTransport {
-        DnsTransport::default()
-            .with_timeout(self.upstream_timeout())
-            .with_socket_pool(RetiringPool::new(self.socket_pool(threads)))
-    }
-
     /// Builds a [`Resolver`] from this config if DNS resolution is enabled,
     /// sending its queries over `transport`.
     ///
@@ -555,6 +538,23 @@ impl Default for IxtrServerConfig {
 }
 
 impl IxtrServerConfig {
+    /// Upstream socket pool tuning. The idle sockets are shared among the
+    /// UDP serving threads, which send most upstream queries.
+    pub fn upstream_socket_pool(&self) -> RetiringPoolConfig {
+        RetiringPoolConfig {
+            threads: self.udp.worker_threads,
+            ..RetiringPoolConfig::default()
+        }
+    }
+
+    /// Transport for queries to upstream servers. Clones share one socket
+    /// pool.
+    pub fn upstream_transport(&self) -> DnsTransport {
+        DnsTransport::default()
+            .with_timeout(self.resolver.upstream_timeout())
+            .with_socket_pool(RetiringPool::new(self.upstream_socket_pool()))
+    }
+
     /// Builds a configuration by overlaying environment variables onto the defaults.
     /// Variables are prefixed with `IXTR_`; unset variables fall back to [`Default`] values.
     /// `on_warn` is called once per invalid or unrecognized env-var value.

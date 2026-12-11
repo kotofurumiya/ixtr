@@ -66,6 +66,12 @@ impl RetiringPoolConfig {
     pub fn max_idle_per_thread(&self) -> usize {
         self.min_idle_per_thread() * 2
     }
+
+    /// Most idle sockets open at once when `threads` threads send queries
+    /// through the pool, counting both address families.
+    pub fn max_idle_total(&self, threads: usize) -> usize {
+        self.max_idle_per_thread() * 2 * threads
+    }
 }
 
 /// Keeps sockets open between queries and closes each at random, separately
@@ -221,6 +227,7 @@ mod tests {
         };
         assert_eq!(config(8192, 4).min_idle_per_thread(), 2048);
         assert_eq!(config(8192, 4).max_idle_per_thread(), 4096);
+        assert_eq!(config(8192, 4).max_idle_total(8), 65536);
         assert_eq!(config(8192, 0).min_idle_per_thread(), 8192);
         assert_eq!(config(2, 8).min_idle_per_thread(), 1);
     }
