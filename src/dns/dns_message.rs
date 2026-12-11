@@ -315,11 +315,11 @@ impl DnsMessage {
     /// included. The caller is responsible for verifying `ns_name` is in-bailiwick.
     /// Addresses are returned with port 53, the standard DNS port.
     pub fn glue_for_ns(&self, ns_name: &str) -> Vec<SocketAddr> {
-        let ns_lower = ns_name.to_lowercase();
+        let ns_lower = ns_name.to_ascii_lowercase();
         let mut addrs = Vec::new();
 
         for rr in &self.additional {
-            if rr.name.to_string().to_lowercase() != ns_lower {
+            if rr.name.to_string().to_ascii_lowercase() != ns_lower {
                 continue;
             }
             match rr.record_type {
@@ -509,7 +509,7 @@ fn ns_names_in_section(raw: &[u8], offset: usize, count: usize) -> Vec<String> {
         if let Ok((ns_name, _)) = domain::parse_domain_from_message(raw, rdata_start)
             && !ns_name.is_empty()
         {
-            names.push(ns_name.to_lowercase());
+            names.push(ns_name.to_ascii_lowercase());
         }
     }
 

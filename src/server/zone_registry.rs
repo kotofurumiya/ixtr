@@ -158,7 +158,7 @@ impl Zone {
 /// registry, but the registry must not rely on that as its only safeguard: any
 /// other caller (CLI, tests, future call sites) gets the same guarantee for free.
 fn normalize_zone_name(zone: &str) -> String {
-    zone.trim_end_matches('.').to_lowercase()
+    zone.trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// Builds the default SOA content synthesized for a newly created zone, following

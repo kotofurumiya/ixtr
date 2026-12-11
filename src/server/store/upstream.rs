@@ -132,10 +132,10 @@ pub fn write_upstream_to_cache<S: DnsStore>(
         let valid: std::collections::HashSet<String> = msg
             .questions
             .iter()
-            .map(|q| q.name.to_string().to_lowercase())
+            .map(|q| q.name.to_string().to_ascii_lowercase())
             .collect();
         for rr in &msg.answers {
-            if !valid.contains(&rr.name.to_string().to_lowercase()) {
+            if !valid.contains(&rr.name.to_string().to_ascii_lowercase()) {
                 return Err(StoreWriteError::AnswerNameMismatch {
                     qname: msg
                         .questions

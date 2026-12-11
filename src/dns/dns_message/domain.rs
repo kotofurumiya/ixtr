@@ -137,7 +137,7 @@ impl Domain {
             if label.is_empty() {
                 continue;
             }
-            let lower = label.to_lowercase();
+            let lower = label.to_ascii_lowercase();
             out.push(lower.len() as u8);
             out.extend_from_slice(lower.as_bytes());
         }
@@ -346,6 +346,16 @@ mod tests {
         assert_eq!(
             Domain::new("EXAMPLE.COM").to_canonical_wire(),
             b"\x07example\x03com\x00"
+        );
+    }
+
+    // RFC 4343 §3: only ASCII letters fold. Folding other code points would change
+    // the signed bytes (and for some, their length), breaking valid signatures.
+    #[test]
+    fn to_canonical_wire_folds_only_ascii_letters() {
+        assert_eq!(
+            Domain::new("ÉX.COM").to_canonical_wire(),
+            "\x03Éx\x03com\x00".as_bytes()
         );
     }
 
