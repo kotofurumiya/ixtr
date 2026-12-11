@@ -1,6 +1,13 @@
 use clap::{Parser, Subcommand};
 use ixtr::cli;
 
+// Every query allocates and frees message buffers on whichever worker thread runs it.
+// glibc malloc serializes those threads on shared arena locks under load;
+// jemalloc keeps per-thread caches instead.
+#[cfg(unix)]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[derive(Parser)]
 #[command(name = "ixtr", version, about)]
 struct Cli {
