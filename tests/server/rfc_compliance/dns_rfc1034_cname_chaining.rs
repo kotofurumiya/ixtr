@@ -23,11 +23,17 @@
 //! Recursive mode:
 //!   - Query for A when CNAME exists → forward to upstream to resolve the chain
 //!     and return the terminal A record if available.
+//!
+//! Both modes:
+//!   - A cached CNAME that answers a query of another type still repeats that
+//!     query's question (RFC 1035 §4.1.2), not the CNAME question that filled
+//!     the cache, over UDP with and without EDNS.
 
 use super::super::helpers;
 
 use std::sync::Arc;
 
+use ixtr::dns::dns_message::wire::RawDnsWire;
 use ixtr::dns::dns_message::{
     DnsHeader, DnsMessage, DnsQuestion, DnsResourceRecord, Domain, RecordClass, RecordType,
     ResponseCode,
@@ -237,4 +243,60 @@ async fn rfc1034_multi_hop_cname_chain_forwarded_with_terminal_record() {
             .any(|r| r.record_type == RecordType::A && r.rdata == [9, 9, 9, 9]),
         "the terminal A record at the end of the chain must be forwarded to the client"
     );
+}
+
+/// Spec: RFC 1034 §3.6.2 with RFC 1035 §4.1.2: a cached CNAME answers other
+/// types at its owner name, and the reply repeats the question it answers.
+/// Verifies:
+/// - Once a CNAME reply for an alias is cached, DS and TXT queries for the alias
+///   are answered with that CNAME.
+/// - Each reply's question section equals the query's byte for byte: the name
+///   as the client spelled it, its QTYPE and its QCLASS. dig and stub resolvers
+///   reject a reply whose question differs from the one they asked.
+/// - Holds for a query with EDNS, which goes through the full query path, and
+///   for one without EDNS, which the UDP fastpath serves.
+#[tokio::test]
+async fn rfc1034_cached_cname_reply_repeats_the_asker_question() {
+    let alias = "alias-echo.cname.test";
+    let mut rdata = Vec::new();
+    Domain::new("target.cname.test").write_qname_to(&mut rdata);
+    let mut fake_resp = DnsMessage::query(6, alias, RecordType::CNAME);
+    fake_resp.header.query_response = true;
+    fake_resp.header.answer_count = 1;
+    fake_resp.answers.push(DnsResourceRecord::new(
+        Domain::new(alias),
+        RecordType::CNAME,
+        RecordClass::IN,
+        300,
+        rdata,
+    ));
+    // The production listeners, unlike the shared test dispatch loop, serve
+    // repeat queries without EDNS from the UDP fastpath.
+    let srv = helpers::spawn_listener_with_resolver(
+        Arc::new(DnsStoreMemory::new()),
+        FakeResolver::instant(fake_resp.to_bytes()),
+    )
+    .await;
+    let fill = DnsMessage::query(6, alias, RecordType::CNAME).to_bytes();
+    helpers::udp_query(srv.udp_addr, &fill).await;
+
+    for qtype in [RecordType::DS, RecordType::TXT] {
+        let plain = DnsMessage::query(7, "Alias-Echo.CNAME.test", qtype).to_bytes();
+        let edns = helpers::build_edns_query(7, "ALIAS-echo.cname.TEST", qtype, 1232);
+        for query in [plain, edns] {
+            let reply = helpers::udp_query(srv.udp_addr, &query).await;
+            assert_eq!(
+                RawDnsWire::question(&reply),
+                RawDnsWire::question(&query),
+                "reply to {qtype:?} must repeat the asker's question"
+            );
+            let msg = DnsMessage::from_bytes(&reply).expect("failed to parse reply");
+            assert!(
+                msg.answers
+                    .iter()
+                    .any(|r| r.record_type == RecordType::CNAME),
+                "{qtype:?} query must be answered from the cached CNAME"
+            );
+        }
+    }
 }
