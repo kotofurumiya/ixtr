@@ -101,8 +101,6 @@ pub struct UdpConfig {
     /// Maximum UDP queries processed at once outside the receive loop,
     /// across all UDP workers. Fastpath cache hits are not counted.
     pub concurrent_max: usize,
-    /// Milliseconds to wait for a UDP datagram read before discarding it.
-    pub read_timeout_ms: u64,
     /// Number of dedicated `send_to` worker tasks. Defaults to
     /// [`UdpConfig::default_send_workers`].
     pub send_workers: usize,
@@ -122,7 +120,6 @@ impl Default for UdpConfig {
             bind_port: 53,
             worker_threads,
             concurrent_max: 4096,
-            read_timeout_ms: 500,
             send_workers: Self::default_send_workers(worker_threads),
             rate_limit_per_sec: 100,
             rate_limit_slip: 2,
@@ -180,12 +177,6 @@ impl UdpConfig {
             concurrent_max: parse_env(
                 "IXTR_UDP_CONCURRENT_MAX",
                 defaults.concurrent_max,
-                true,
-                on_warn,
-            ),
-            read_timeout_ms: parse_env(
-                "IXTR_UDP_READ_TIMEOUT_MS",
-                defaults.read_timeout_ms,
                 true,
                 on_warn,
             ),

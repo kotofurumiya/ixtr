@@ -134,7 +134,6 @@ pub struct UdpServer<C: Clock = crate::utils::time::RealClock> {
     pub(crate) processor: Arc<dyn AnyQueryProcessor>,
     pub(crate) transport: UdpTransport,
     pub(crate) rate_limiter: Arc<RateLimiter<C>>,
-    pub(crate) read_timeout: Duration,
     pub(crate) send_txs: Arc<Vec<mpsc::UnboundedSender<UdpSendItem>>>,
     pub(crate) in_flight: Arc<Semaphore>,
     pub(crate) ctx: Arc<AppContext>,
@@ -146,7 +145,6 @@ impl<C: Clock> DnsListener for UdpServer<C> {
             processor,
             mut transport,
             rate_limiter,
-            read_timeout,
             send_txs,
             in_flight,
             ctx,
@@ -160,18 +158,16 @@ impl<C: Clock> DnsListener for UdpServer<C> {
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() { break; }
                 }
-                result = timeout(read_timeout, transport.recv()) => {
+                result = transport.recv() => {
                     let datagram = match result {
-                        Ok(Ok(d)) => d,
-                        Ok(Err(e)) => {
+                        Ok(d) => d,
+                        Err(e) => {
                             ctx.logger.log(
                                 LogRecord::new(LogLevel::Warn, "UDP recv error")
                                     .field("error", e.to_string()),
                             );
                             continue;
                         }
-                        // Timeout: loop back to check shutdown.
-                        Err(_) => continue,
                     };
                     if datagram.truncated {
                         ctx.logger.log(
@@ -501,7 +497,6 @@ mod tests {
             processor,
             transport,
             rate_limiter: Arc::new(RateLimiter::new(0)),
-            read_timeout: Duration::from_millis(500),
             send_txs: Arc::new(vec![tx]),
             in_flight: Arc::new(Semaphore::new(in_flight)),
             ctx: Arc::new(AppContext::new(Arc::new(NoopLogger))),
