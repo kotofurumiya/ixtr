@@ -103,7 +103,7 @@ impl<C: Clock> ForwardingResolver<C> {
     /// See [`first_usable_reply`] for how replies are ranked.
     async fn do_upstream(&self, request: &[u8]) -> Result<Vec<u8>, ForwardingResolverError> {
         let req: Arc<[u8]> = Arc::from(request);
-        let transport = self.transport;
+        let transport = &self.transport;
         first_usable_reply(self.upstreams.iter().map(|&addr| {
             let r = Arc::clone(&req);
             async move { transport.exchange(&r, addr).await }

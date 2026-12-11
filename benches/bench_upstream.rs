@@ -62,8 +62,10 @@ fn bench_udp_exchange(c: &mut Criterion) {
         ));
         group.bench_function(format!("concurrency={concurrency}"), |b| {
             b.to_async(&rt).iter(|| async {
+                let transport = &transport;
                 let tasks: Vec<_> = (0..concurrency)
                     .map(|_| {
+                        let transport = transport.clone();
                         tokio::spawn(async move {
                             for _ in 0..EXCHANGES_PER_TASK {
                                 transport.exchange(&QUERY, upstream).await.unwrap();
