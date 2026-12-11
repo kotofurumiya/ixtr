@@ -466,34 +466,44 @@ impl RawDnsWire {
         Some(u16::from_be_bytes([fixed[2], fixed[3]]))
     }
 
-    /// Returns the wire-encoded name of the first question in raw DNS wire bytes,
-    /// including its terminal zero label, without allocation.
+    /// Returns the wire encoding of the first question in raw DNS wire bytes:
+    /// its name with the terminal zero label, then QTYPE and QCLASS. Does not
+    /// allocate.
     ///
     /// Returns `None` for malformed input or compression pointers.
-    pub fn question_name(raw: &[u8]) -> Option<&[u8]> {
+    pub fn question(raw: &[u8]) -> Option<&[u8]> {
         let end = Self::first_question_end(raw)?;
-        Some(&raw[HEADER_LEN..end - 4])
+        Some(&raw[HEADER_LEN..end])
     }
 
-    /// Spells the first question's name exactly as `qname`, the wire-encoded
-    /// name of the query being answered.
+    /// Replaces the first question with `question`, the wire-encoded question
+    /// of the query being answered.
     ///
-    /// A stored reply carries the spelling of whichever query filled the cache,
-    /// but a response must repeat the asker's question with its case preserved
-    /// (RFC 1035 §2.3.3, RFC 4343 §4). Compression pointers into the question
-    /// pick up the same spelling. Leaves the message unchanged unless its first
-    /// question names the same domain as `qname`, differing at most in ASCII
-    /// letter case.
-    pub fn set_question_name(&mut self, qname: &[u8]) {
+    /// A stored reply carries the question of whichever query filled the cache.
+    /// That question can differ from the asker's in letter case, and also in
+    /// type when one entry answers several types: a CNAME answers every type at
+    /// its owner name (RFC 1034 §3.6.2) and an NXDOMAIN covers the whole name
+    /// (RFC 2308 §5). A response must repeat the asker's question exactly
+    /// (RFC 1035 §4.1.1, RFC 4343 §4). Compression pointers into the question
+    /// pick up the asker's name spelling. Leaves the message unchanged unless
+    /// its first question names the same domain as `question`, differing at
+    /// most in ASCII letter case.
+    pub fn set_question(&mut self, question: &[u8]) {
         let Some(end) = Self::first_question_end(&self.buffer) else {
             return;
         };
-        let current = &mut self.buffer[HEADER_LEN..end - 4];
+        let Some(name_len) = question.len().checked_sub(4) else {
+            return;
+        };
+        let (asked_name, asked_fixed) = question.split_at(name_len);
+        let current = &mut self.buffer[HEADER_LEN..end];
+        let (name, fixed) = current.split_at_mut(current.len() - 4);
         // Length octets are at most 63 and so never ASCII letters: a
         // case-insensitive match over the whole encoding also requires the
         // label boundaries to line up.
-        if current.eq_ignore_ascii_case(qname) {
-            current.copy_from_slice(qname);
+        if name.eq_ignore_ascii_case(asked_name) {
+            name.copy_from_slice(asked_name);
+            fixed.copy_from_slice(asked_fixed);
         }
     }
 
@@ -987,24 +997,37 @@ mod tests {
     }
 
     #[test]
-    fn set_question_name_takes_the_asker_spelling() {
+    fn set_question_takes_the_asker_spelling() {
         let asked = DnsMessage::query(1, "wWw.ExAmple.COM", RecordType::A).to_bytes();
         let mut reply = RawDnsWire::from(reply_to(&upstream_query()));
         // The stored reply names "Example.com"; only a same-name query rewrites it.
-        reply.set_question_name(RawDnsWire::question_name(&asked).unwrap());
+        reply.set_question(RawDnsWire::question(&asked).unwrap());
         assert_eq!(reply.get_qname(), Some(&b"\x07Example\x03com\x00"[..]));
 
         let asked = DnsMessage::query(1, "eXAMPLE.cOM", RecordType::A).to_bytes();
-        reply.set_question_name(RawDnsWire::question_name(&asked).unwrap());
+        reply.set_question(RawDnsWire::question(&asked).unwrap());
         assert_eq!(reply.get_qname(), Some(&b"\x07eXAMPLE\x03cOM\x00"[..]));
     }
 
     #[test]
-    fn set_question_name_ignores_a_name_differing_outside_ascii_letters() {
+    fn set_question_takes_the_asker_type() {
+        // A cached CNAME reply also answers other types at its owner name.
+        let stored = DnsMessage::query(1, "www.example.com", RecordType::CNAME).to_bytes();
+        let asked = DnsMessage::query(1, "WWW.example.com", RecordType::DS).to_bytes();
+        let mut reply = RawDnsWire::from(reply_to(&stored));
+        reply.set_question(RawDnsWire::question(&asked).unwrap());
+        assert_eq!(
+            RawDnsWire::question(reply.as_ref()),
+            RawDnsWire::question(&asked)
+        );
+    }
+
+    #[test]
+    fn set_question_ignores_a_name_differing_outside_ascii_letters() {
         let stored = DnsMessage::query(1, "É.test", RecordType::A).to_bytes();
-        let asked = DnsMessage::query(1, "é.test", RecordType::A).to_bytes();
+        let asked = DnsMessage::query(1, "é.test", RecordType::AAAA).to_bytes();
         let mut reply = RawDnsWire::from(stored.clone());
-        reply.set_question_name(RawDnsWire::question_name(&asked).unwrap());
+        reply.set_question(RawDnsWire::question(&asked).unwrap());
         assert_eq!(reply.into_bytes(), stored);
     }
 

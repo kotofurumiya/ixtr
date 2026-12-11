@@ -375,7 +375,7 @@ impl<R: Resolve> QueryHandler<R> {
         w.decrement_ttls(elapsed_secs);
         w.set_transaction_id(request.header.id);
         if let Some(question) = request.questions.first() {
-            w.set_question_name(&question.name.to_qname_full());
+            w.set_question(&question.to_bytes());
         }
         w.set_recursion_available(has_resolver);
         // Mirror RD from the client request (RFC 1035 §4.1.1). The cached wire retains the
