@@ -310,7 +310,15 @@ impl IterativeResolver {
             None => return Err(IterativeResolverError::NoNameservers),
         };
 
-        let cached = self.delegations.closest(qname);
+        // A DS RRset belongs to the parent side of its zone cut (RFC 4035
+        // §3.1.4.1). The servers of `qname`'s own zone answer a DS query for
+        // their apex with a NODATA signed by the child's keys, which no
+        // validator can chain from the parent, so the walk starts above the cut.
+        let cached = if qtype == RecordType::DS {
+            self.delegations.closest_above(qname)
+        } else {
+            self.delegations.closest(qname)
+        };
         // The zone whose servers `nameservers` holds, for judging whether a
         // referral from them moves down towards `qname`.
         let mut zone = cached.as_ref().map_or(".".to_string(), |c| c.zone.clone());
@@ -1356,6 +1364,39 @@ mod tests {
 
         assert_eq!(root_queries.load(Ordering::SeqCst), 1);
         assert_eq!(leaf_queries.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn ds_query_for_a_cached_zone_goes_to_the_parent_servers() {
+        use std::sync::atomic::Ordering;
+        let (root, root_queries) = spawn_server(|q, _| {
+            if q.questions[0].record_type == RecordType::DS {
+                let ds = DnsResourceRecord::new(
+                    Domain::new("example.test"),
+                    RecordType::DS,
+                    RecordClass::IN,
+                    300,
+                    vec![0, 1, 13, 2],
+                );
+                make_msg(ResponseCode::NoError, vec![ds], vec![], vec![])
+            } else {
+                referral_to_example_test()
+            }
+        })
+        .await;
+        let (leaf, leaf_queries) = spawn_server(|q, _| answer_for(q)).await;
+        let resolver = IterativeResolver::default()
+            .with_root_hints(vec![root])
+            .with_ns_addrs([("ns1.example.test", leaf)]);
+        assert!(resolve(&resolver, 1, "a.example.test").await.is_some());
+
+        let query = DnsMessage::query(2, "example.test", RecordType::DS).to_bytes();
+        let raw = resolver.forward_inner(&query).await.expect("answer");
+        let msg = DnsMessage::from_bytes(&raw).unwrap();
+
+        assert_eq!(msg.answers[0].record_type, RecordType::DS);
+        assert_eq!(root_queries.load(Ordering::SeqCst), 2);
+        assert_eq!(leaf_queries.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

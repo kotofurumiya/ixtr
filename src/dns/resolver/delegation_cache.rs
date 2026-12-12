@@ -91,6 +91,19 @@ impl<C: Clock> DelegationCache<C> {
         None
     }
 
+    /// Returns the live delegation for the deepest zone strictly above
+    /// `qname`, or `None` when only the root is known.
+    ///
+    /// That zone holds the DS records of a zone cut at `qname`, which the
+    /// servers of `qname`'s own zone cannot answer for.
+    pub(crate) fn closest_above(&self, qname: &str) -> Option<CachedDelegation> {
+        let name = normalize(qname);
+        match name.split_once('.') {
+            Some((_, parent)) => self.closest(parent),
+            None => None,
+        }
+    }
+
     /// Remembers the name servers of `zone` for `ttl`, capped at
     /// [`MAX_DELEGATION_TTL`]. A delegation with no server is not stored.
     pub(crate) fn store(
@@ -171,6 +184,20 @@ mod tests {
         cache.store("example.com", vec![addr(1)], vec![], TTL);
 
         assert!(cache.closest("badexample.com").is_none());
+    }
+
+    #[test]
+    fn closest_above_skips_the_zone_at_the_name_itself() {
+        let (cache, _) = cache_on_fake_clock();
+        cache.store("com", vec![addr(1)], vec![], TTL);
+        cache.store("example.com", vec![addr(2)], vec![], TTL);
+
+        assert_eq!(cache.closest_above("example.com.").unwrap().zone, "com");
+        assert_eq!(
+            cache.closest_above("www.example.com").unwrap().zone,
+            "example.com"
+        );
+        assert!(cache.closest_above("com").is_none());
     }
 
     #[test]
