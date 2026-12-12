@@ -18,29 +18,22 @@
 //! An NXDOMAIN entry shadows any type-level entries for the same name (RFC 2308 §2.1).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::dns::dns_message::{DnsResourceRecord, RecordType, wire::RawDnsWire};
 use crate::dns::dnssec::ValidationState;
 use crate::utils::container::{ClockCache, Weighted};
 use crate::utils::time::{Clock, RealClock};
 
-/// A single cache entry: each variant is fully self-contained with its own expiry.
-///
-/// The map-level distinction (nxdomain map vs. typed map) is enforced by the
-/// insertion path, not by the type itself.
-#[derive(Debug, Clone)]
-enum CacheEntry {
+/// What a cache entry answers with.
+#[derive(Debug)]
+enum CachedAnswer {
     /// Successful positive response stored verbatim as raw wire bytes.
     Positive {
         wire: Arc<RawDnsWire>,
         /// `wire` without DNSSEC proof records; see [`LookupResult::RawWire::without_proof`].
         without_proof: Option<Arc<RawDnsWire>>,
         state: ValidationState,
-        /// Absolute expiry as milliseconds since Unix epoch. `None` pins the entry permanently.
-        expires_at: Option<u64>,
-        /// When this entry was inserted, milliseconds since Unix epoch. Used to compute
-        /// how much of the original TTL has elapsed on a cache hit (RFC 1035 §3.2.1).
-        stored_at: u64,
     },
     /// NXDOMAIN: the queried name does not exist (RFC 2308 §2.1).
     ///
@@ -49,43 +42,65 @@ enum CacheEntry {
     Nxdomain {
         wire: Option<Arc<RawDnsWire>>,
         state: ValidationState,
-        expires_at: Option<u64>,
-        stored_at: u64,
     },
     /// NODATA: the name exists but has no records of the queried type (RFC 2308 §2.2).
     ///
-    /// Like [`CacheEntry::Nxdomain`], the upstream wire is preserved so that cache
+    /// Like [`CachedAnswer::Nxdomain`], the upstream wire is preserved so that cache
     /// hits keep their denial-of-existence proof and validation state.
     Nodata {
         wire: Option<Arc<RawDnsWire>>,
         state: ValidationState,
-        expires_at: Option<u64>,
-        stored_at: u64,
     },
 }
+
+/// A single cache entry: an answer and how long it stays valid.
+///
+/// The map-level distinction (nxdomain map vs. typed map) is enforced by the
+/// insertion path, not by the type itself.
+#[derive(Debug)]
+struct CacheEntry {
+    answer: CachedAnswer,
+    /// Absolute expiry as milliseconds since Unix epoch. `None` pins the entry permanently.
+    expires_at: Option<u64>,
+    /// When this entry was inserted, milliseconds since Unix epoch. Used to compute
+    /// how much of the original TTL has already elapsed on a cache hit (RFC 1035 §3.2.1).
+    stored_at: u64,
+    /// Set by the first lookup told to prefetch this entry, so that one entry
+    /// triggers at most one refresh however often it is read.
+    prefetch_claimed: AtomicBool,
+}
+
+/// Shortest TTL, in milliseconds, worth refreshing ahead of expiry. A popular
+/// answer that lives only a few seconds would be fetched again almost without
+/// pause, so such answers are left to expire. BIND draws the same line at 9
+/// seconds.
+const MIN_PREFETCH_TTL_MILLIS: u64 = 10_000;
+
+/// An entry is due for prefetch once less than one Nth of its TTL is left.
+/// Unbound prefetches in the last 10% of the TTL as well.
+const PREFETCH_TTL_FRACTION: u64 = 10;
 
 /// Bytes charged for one entry on top of its wire messages: the name key,
 /// map slots and the entry itself.
 const ENTRY_OVERHEAD_BYTES: usize = 160;
 
 impl CacheEntry {
-    /// When the entry stops answering, in Unix milliseconds, or `None` for
-    /// this server's own records, which never expire.
-    fn expires_at(&self) -> Option<u64> {
-        match self {
-            Self::Positive { expires_at, .. }
-            | Self::Nxdomain { expires_at, .. }
-            | Self::Nodata { expires_at, .. } => *expires_at,
+    fn new(answer: CachedAnswer, expires_at: Option<u64>, stored_at: u64) -> Self {
+        Self {
+            answer,
+            expires_at,
+            stored_at,
+            prefetch_claimed: AtomicBool::new(false),
         }
     }
 
     fn is_expired(&self, now_millis: u64) -> bool {
-        self.expires_at().is_some_and(|t| now_millis >= t)
+        self.expires_at.is_some_and(|t| now_millis >= t)
     }
 
     /// `true` for an entry that never expires, which eviction leaves alone.
     fn is_pinned(&self) -> bool {
-        self.expires_at().is_none()
+        self.expires_at.is_none()
     }
 
     /// Bytes this entry counts against the budget; zero for a pinned entry.
@@ -93,13 +108,13 @@ impl CacheEntry {
         if self.is_pinned() {
             return 0;
         }
-        let wires = match self {
-            Self::Positive {
+        let wires = match &self.answer {
+            CachedAnswer::Positive {
                 wire,
                 without_proof,
                 ..
             } => wire.len() + without_proof.as_ref().map_or(0, |w| w.len()),
-            Self::Nxdomain { wire, .. } | Self::Nodata { wire, .. } => {
+            CachedAnswer::Nxdomain { wire, .. } | CachedAnswer::Nodata { wire, .. } => {
                 wire.as_ref().map_or(0, |w| w.len())
             }
         };
@@ -112,51 +127,58 @@ impl CacheEntry {
     /// records, not cached upstream answers, so they always answer with their
     /// configured TTL rather than decaying (an authoritative server is the source
     /// of truth, not a cache tracking a client's remaining lifetime).
-    fn elapsed_secs(expires_at: Option<u64>, stored_at: u64, now_millis: u64) -> u32 {
-        if expires_at.is_none() {
+    fn elapsed_secs(&self, now_millis: u64) -> u32 {
+        if self.expires_at.is_none() {
             return 0;
         }
-        (now_millis.saturating_sub(stored_at) / 1_000).min(u64::from(u32::MAX)) as u32
+        (now_millis.saturating_sub(self.stored_at) / 1_000).min(u64::from(u32::MAX)) as u32
+    }
+
+    /// Returns `true` once per entry, on the first call made after the entry
+    /// enters the last part of its TTL. Pinned entries and short TTLs never
+    /// qualify.
+    fn claim_prefetch(&self, now_millis: u64) -> bool {
+        let Some(expires_at) = self.expires_at else {
+            return false;
+        };
+        let ttl = expires_at.saturating_sub(self.stored_at);
+        let remaining = expires_at.saturating_sub(now_millis);
+        ttl >= MIN_PREFETCH_TTL_MILLIS
+            && remaining * PREFETCH_TTL_FRACTION <= ttl
+            && !self.prefetch_claimed.swap(true, Ordering::Relaxed)
     }
 
     fn to_lookup_result(&self, now_millis: u64) -> LookupResult {
-        match self {
-            Self::Positive {
+        let elapsed_secs = self.elapsed_secs(now_millis);
+        let prefetch = self.claim_prefetch(now_millis);
+        match &self.answer {
+            CachedAnswer::Positive {
                 wire,
                 without_proof,
                 state,
-                expires_at,
-                stored_at,
             } => LookupResult::RawWire {
                 wire: Arc::clone(wire),
                 without_proof: without_proof.clone(),
                 state: *state,
-                elapsed_secs: Self::elapsed_secs(*expires_at, *stored_at, now_millis),
+                elapsed_secs,
+                prefetch,
             },
             // The cache layer has no notion of zone ownership, so `soa` is always `None`
             // here; the query processor fills it in from the zone registry when the
             // queried name falls under a locally-served zone.
-            Self::Nxdomain {
-                wire,
-                state,
-                expires_at,
-                stored_at,
-            } => LookupResult::Nxdomain {
+            CachedAnswer::Nxdomain { wire, state } => LookupResult::Nxdomain {
                 wire: wire.clone(),
                 validation_state: *state,
                 soa: None,
-                elapsed_secs: Self::elapsed_secs(*expires_at, *stored_at, now_millis),
+                elapsed_secs,
+                prefetch,
             },
-            Self::Nodata {
-                wire,
-                state,
-                expires_at,
-                stored_at,
-            } => LookupResult::Nodata {
+            CachedAnswer::Nodata { wire, state } => LookupResult::Nodata {
                 wire: wire.clone(),
                 validation_state: *state,
                 soa: None,
-                elapsed_secs: Self::elapsed_secs(*expires_at, *stored_at, now_millis),
+                elapsed_secs,
+                prefetch,
             },
         }
     }
@@ -174,6 +196,11 @@ pub enum LookupResult {
     /// callers must subtract it from every RR TTL (via [`RawDnsWire::decrement_ttls`])
     /// before returning the wire to a client, so repeated cache hits count down rather
     /// than always showing the original TTL (RFC 1035 §3.2.1).
+    ///
+    /// `prefetch` is `true` for the one lookup that first finds the entry in the
+    /// last tenth of its TTL. That caller should resolve the question again in the
+    /// background, so a fresh answer replaces the entry before it expires and later
+    /// clients do not wait for upstream.
     RawWire {
         wire: Arc<RawDnsWire>,
         /// The same answer with DNSSEC proof records removed, for requesters that did
@@ -182,6 +209,7 @@ pub enum LookupResult {
         without_proof: Option<Arc<RawDnsWire>>,
         state: ValidationState,
         elapsed_secs: u32,
+        prefetch: bool,
     },
     /// Negatively cached NXDOMAIN: the name does not exist (RFC 2308 §2.1).
     ///
@@ -197,6 +225,8 @@ pub enum LookupResult {
         soa: Option<DnsResourceRecord>,
         /// See [`LookupResult::RawWire::elapsed_secs`]; seconds elapsed since caching.
         elapsed_secs: u32,
+        /// See [`LookupResult::RawWire`].
+        prefetch: bool,
     },
     /// Negatively cached NODATA: the name exists but has no records of this type (RFC 2308 §2.2).
     ///
@@ -206,9 +236,23 @@ pub enum LookupResult {
         validation_state: ValidationState,
         soa: Option<DnsResourceRecord>,
         elapsed_secs: u32,
+        prefetch: bool,
     },
     /// No cache entry; the caller must query upstream.
     Miss,
+}
+
+impl LookupResult {
+    /// `true` when the caller should refresh this entry in the background;
+    /// see [`LookupResult::RawWire`].
+    pub fn prefetch_due(&self) -> bool {
+        match self {
+            Self::RawWire { prefetch, .. }
+            | Self::Nxdomain { prefetch, .. }
+            | Self::Nodata { prefetch, .. } => *prefetch,
+            Self::Miss => false,
+        }
+    }
 }
 
 /// Configuration for [`DnsCacheMemory`].
@@ -452,13 +496,15 @@ impl<C: Clock> DnsCacheMemory<C> {
             })
             .filter(|w| !w.carries_dnssec_proof())
             .map(Arc::new);
-        let entry = CacheEntry::Positive {
-            wire,
-            without_proof,
-            state,
-            expires_at: self.expiry_for(ttl_secs),
-            stored_at: self.clock.now_unix_millis(),
-        };
+        let entry = CacheEntry::new(
+            CachedAnswer::Positive {
+                wire,
+                without_proof,
+                state,
+            },
+            self.expiry_for(ttl_secs),
+            self.clock.now_unix_millis(),
+        );
         self.names.update(Self::make_name_key(qname), |slot| {
             let name = slot.get_or_insert_default();
             name.nxdomain = None;
@@ -473,12 +519,11 @@ impl<C: Clock> DnsCacheMemory<C> {
         wire: Option<Arc<RawDnsWire>>,
         state: ValidationState,
     ) {
-        let entry = CacheEntry::Nxdomain {
-            wire,
-            state,
-            expires_at: self.expiry_for(ttl_secs),
-            stored_at: self.clock.now_unix_millis(),
-        };
+        let entry = CacheEntry::new(
+            CachedAnswer::Nxdomain { wire, state },
+            self.expiry_for(ttl_secs),
+            self.clock.now_unix_millis(),
+        );
         self.names.update(Self::make_name_key(qname), |slot| {
             slot.get_or_insert_default().nxdomain = Some(entry);
         });
@@ -492,12 +537,11 @@ impl<C: Clock> DnsCacheMemory<C> {
         wire: Option<Arc<RawDnsWire>>,
         state: ValidationState,
     ) {
-        let entry = CacheEntry::Nodata {
-            wire,
-            state,
-            expires_at: self.expiry_for(ttl_secs),
-            stored_at: self.clock.now_unix_millis(),
-        };
+        let entry = CacheEntry::new(
+            CachedAnswer::Nodata { wire, state },
+            self.expiry_for(ttl_secs),
+            self.clock.now_unix_millis(),
+        );
         self.names.update(Self::make_name_key(qname), |slot| {
             slot.get_or_insert_default()
                 .set_typed(qtype.to_u16(), entry);
@@ -575,6 +619,49 @@ mod tests {
             cache.lookup("example.com", RecordType::A),
             LookupResult::RawWire { .. }
         ));
+    }
+
+    fn prefetch_flag(cache: &DnsCacheMemory<FakeClock>, qname: &str) -> bool {
+        cache.lookup(qname, RecordType::A).prefetch_due()
+    }
+
+    #[test]
+    fn one_lookup_in_the_last_tenth_of_the_ttl_is_told_to_prefetch() {
+        let clock = FakeClock::new(0);
+        let cache = make_cache_with_clock(clock.clone());
+        cache.store_positive("example.com", RecordType::A, make_wire(1), Some(100));
+
+        clock.set(89_000);
+        assert!(!prefetch_flag(&cache, "example.com"));
+        clock.set(90_000);
+        assert!(prefetch_flag(&cache, "example.com"));
+        assert!(!prefetch_flag(&cache, "example.com"));
+
+        // A fresh answer stored in its place can be prefetched again.
+        cache.store_positive("example.com", RecordType::A, make_wire(2), Some(100));
+        clock.set(180_000);
+        assert!(prefetch_flag(&cache, "example.com"));
+    }
+
+    #[test]
+    fn short_ttls_and_pinned_entries_are_never_prefetched() {
+        let clock = FakeClock::new(0);
+        let cache = make_cache_with_clock(clock.clone());
+        cache.store_positive("short.example", RecordType::A, make_wire(1), Some(9));
+        cache.store_positive("pinned.example", RecordType::A, make_wire(2), None);
+        cache.store_nxdomain(
+            "gone.example",
+            Some(100),
+            None,
+            ValidationState::Indeterminate,
+        );
+
+        clock.set(8_500);
+        assert!(!prefetch_flag(&cache, "short.example"));
+        clock.set(99_000);
+        assert!(!prefetch_flag(&cache, "pinned.example"));
+        // Negative answers are refreshed like positive ones.
+        assert!(prefetch_flag(&cache, "gone.example"));
     }
 
     #[test]

@@ -1,9 +1,10 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::dns::dns_message::{
     DnsHeader, DnsMessage, DnsQuestion, DnsResourceRecord, Domain, RecordClass, RecordType,
@@ -15,6 +16,7 @@ use super::delegation_cache::{CachedDelegation, DelegationCache};
 use super::inflight::{CoalesceKey, CoalesceRole, DEFAULT_FAILURE_BACKOFF, InflightTracker};
 use super::ns_addr_cache::{NsAddrCache, NsAddrLookup};
 use super::root_hints::{RootHintStore, store_with_addrs};
+use super::server_rtt::ServerRtt;
 use super::transport::DnsTransport;
 use crate::utils::backoff::ExponentialBackoff;
 
@@ -30,6 +32,21 @@ const MAX_EXCHANGES_PER_QUERY: u16 = 100;
 /// `max-ns-address-qperq`, the NXNSAttack mitigation
 /// (https://www.nxnsattack.com/).
 const MAX_NS_LOOKUPS_PER_QUERY: u8 = 10;
+
+/// How many glue-less NS names of a delegation are resolved in the background
+/// each time a client query uses it while it still has a known address.
+/// Matches the depth-0 entry of Unbound's default `target-fetch-policy`.
+const TARGET_FETCHES_PER_USE: usize = 3;
+
+/// Upper bound on name server exchanges of one background NS address lookup,
+/// enough to walk from the root to a name server's zone and ask for both
+/// address types.
+const TARGET_FETCH_EXCHANGES: u16 = 16;
+
+/// How many more times the servers of a delegation that stayed silent are
+/// asked once every server has been tried. Each round waits twice as long
+/// for each of them, as RFC 6298 §5.5 backs off a retransmission timer.
+const SILENT_SERVER_RETRIES: u8 = 2;
 
 /// Errors produced during iterative DNS resolution.
 #[derive(Debug, thiserror::Error)]
@@ -58,6 +75,10 @@ pub enum IterativeResolverError {
 struct QueryBudget {
     exchanges_left: u16,
     ns_lookups_left: u8,
+    /// Whether delegations used by this query may start background lookups
+    /// of their glue-less NS names. Off for those lookups themselves, so one
+    /// client query starts them at most one level deep.
+    fetches_targets: bool,
 }
 
 impl Default for QueryBudget {
@@ -65,11 +86,23 @@ impl Default for QueryBudget {
         Self {
             exchanges_left: MAX_EXCHANGES_PER_QUERY,
             ns_lookups_left: MAX_NS_LOOKUPS_PER_QUERY,
+            fetches_targets: true,
         }
     }
 }
 
 impl QueryBudget {
+    /// The budget of a background lookup of one NS name's addresses. It is far
+    /// smaller than a client query's, so the lookups a referral can start in
+    /// the background add little to what the client query itself may cost.
+    fn for_target_fetch() -> Self {
+        Self {
+            exchanges_left: TARGET_FETCH_EXCHANGES,
+            ns_lookups_left: 1,
+            fetches_targets: false,
+        }
+    }
+
     /// Takes one name server exchange from the budget.
     fn spend_exchange(&mut self) -> Result<(), IterativeResolverError> {
         self.exchanges_left = self
@@ -100,10 +133,10 @@ impl QueryBudget {
 /// they are tried.
 ///
 /// Names whose addresses are already known (static overrides, trusted glue,
-/// the NS address cache) are tried first. Glue-less names are kept as names and
-/// resolved one at a time, only after every known address has failed, so a
-/// referral listing many glue-less NS names costs one NS address lookup when
-/// the first resolved server answers.
+/// the NS address cache) are tried first. Glue-less names are kept as names.
+/// The query resolves them one at a time, only after every known address has
+/// failed. A few of them are also resolved in the background, so that later
+/// queries can pick among more servers.
 #[derive(Default)]
 struct Delegation {
     addrs: VecDeque<SocketAddr>,
@@ -120,6 +153,27 @@ impl Delegation {
 
     fn is_empty(&self) -> bool {
         self.addrs.is_empty() && self.unresolved.is_empty()
+    }
+
+    /// Moves the unresolved NS names whose addresses the NS address cache now
+    /// holds into the known addresses, and drops those that failed recently.
+    fn adopt_resolved(&mut self, cache: &NsAddrCache) {
+        self.unresolved
+            .retain(|ns_name| match cache.lookup(ns_name) {
+                NsAddrLookup::Addrs(addrs) => {
+                    self.addrs.extend(addrs);
+                    false
+                }
+                NsAddrLookup::RecentlyFailed => false,
+                NsAddrLookup::Unknown => true,
+            });
+    }
+
+    /// Takes the known address that ranks first, the earliest listed among
+    /// equals.
+    fn take_fastest(&mut self, rtt: &ServerRtt) -> Option<SocketAddr> {
+        let i = (0..self.addrs.len()).min_by_key(|&i| rtt.rank(self.addrs[i]))?;
+        self.addrs.remove(i)
     }
 }
 
@@ -145,18 +199,24 @@ impl From<CachedDelegation> for Delegation {
 ///
 /// The resolver does not manage root hint loading or priming; that is the caller's
 /// responsibility. Pass a pre-loaded [`RootHintStore`] to `new`.
+///
+/// Clones share every cache, so a clone is a handle to the same resolver.
+#[derive(Clone)]
 pub struct IterativeResolver {
     roots: Arc<RootHintStore>,
     transport: DnsTransport,
     inflight: Arc<InflightTracker>,
-    ns_addr_cache: NsAddrCache,
-    delegations: DelegationCache,
+    ns_addr_cache: Arc<NsAddrCache>,
+    delegations: Arc<DelegationCache>,
+    server_rtt: Arc<ServerRtt>,
+    /// NS names whose addresses a background lookup is resolving now.
+    target_fetches: Arc<Mutex<HashSet<String>>>,
     max_hops: u8,
     /// Pins specific NS names to fixed addresses.
     ///
     /// When non-empty, a matching entry takes priority over in-bailiwick glue
     /// and out-of-bailiwick recursive resolution. Empty in production.
-    ns_addrs: HashMap<String, SocketAddr>,
+    ns_addrs: Arc<HashMap<String, SocketAddr>>,
 }
 
 impl Default for IterativeResolver {
@@ -168,10 +228,12 @@ impl Default for IterativeResolver {
             roots: Arc::new(RootHintStore::new()),
             transport: DnsTransport::default(),
             inflight: Arc::new(InflightTracker::default()),
-            ns_addr_cache: NsAddrCache::new(DEFAULT_FAILURE_BACKOFF),
-            delegations: DelegationCache::default(),
+            ns_addr_cache: Arc::new(NsAddrCache::new(DEFAULT_FAILURE_BACKOFF)),
+            delegations: Arc::default(),
+            server_rtt: Arc::default(),
+            target_fetches: Arc::default(),
             max_hops: DEFAULT_MAX_HOPS,
-            ns_addrs: HashMap::new(),
+            ns_addrs: Arc::default(),
         }
     }
 }
@@ -199,7 +261,7 @@ impl IterativeResolver {
     pub fn with_failure_backoff(self, failure_backoff: ExponentialBackoff) -> Self {
         Self {
             inflight: Arc::new(InflightTracker::new(failure_backoff)),
-            ns_addr_cache: NsAddrCache::new(failure_backoff),
+            ns_addr_cache: Arc::new(NsAddrCache::new(failure_backoff)),
             ..self
         }
     }
@@ -225,7 +287,7 @@ impl IterativeResolver {
         addrs: impl IntoIterator<Item = (impl Into<String>, SocketAddr)>,
     ) -> Self {
         Self {
-            ns_addrs: addrs.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            ns_addrs: Arc::new(addrs.into_iter().map(|(k, v)| (k.into(), v)).collect()),
             ..self
         }
     }
@@ -310,16 +372,21 @@ impl IterativeResolver {
             None => return Err(IterativeResolverError::NoNameservers),
         };
 
-        let cached = self.delegations.closest(qname);
+        // A DS RRset belongs to the parent side of its zone cut (RFC 4035
+        // §3.1.4.1). The servers of `qname`'s own zone answer a DS query for
+        // their apex with a NODATA signed by the child's keys, which no
+        // validator can chain from the parent, so the walk starts above the cut.
+        let cached = if qtype == RecordType::DS {
+            self.delegations.closest_above(qname)
+        } else {
+            self.delegations.closest(qname)
+        };
         // The zone whose servers `nameservers` holds, for judging whether a
         // referral from them moves down towards `qname`.
         let mut zone = cached.as_ref().map_or(".".to_string(), |c| c.zone.clone());
         // Set while `nameservers` still holds a cached delegation that has not
         // produced a usable response, so a stale entry can be dropped.
         let mut unconfirmed_cut = cached.as_ref().map(|c| c.zone.clone());
-        // True only while `nameservers` still holds the root hints. Used to
-        // grant root referrals the TLD-bootstrap glue exception below.
-        let mut querying_root = cached.is_none();
         let mut nameservers = match cached {
             Some(c) => Delegation::from(c),
             None => Delegation::from_addrs(self.roots.addrs()),
@@ -349,7 +416,6 @@ impl IterativeResolver {
                         self.delegations.evict(&cut);
                     }
                     zone = ".".to_string();
-                    querying_root = true;
                     nameservers = Delegation::from_addrs(self.roots.addrs());
                     continue;
                 }
@@ -401,7 +467,7 @@ impl IterativeResolver {
                         return Err(IterativeResolverError::NoNameservers);
                     }
 
-                    let next = self.delegation(&ns_names, &msg, &delegated_zone, querying_root);
+                    let next = self.delegation(&ns_names, &msg, &zone);
                     if next.is_empty() {
                         return Err(IterativeResolverError::NoNameservers);
                     }
@@ -419,7 +485,6 @@ impl IterativeResolver {
                     zone = delegated_zone;
                     unconfirmed_cut = None;
                     nameservers = next;
-                    querying_root = false;
                 }
                 Classification::Error => {
                     // Non-actionable response; try the next name server on the next iteration.
@@ -430,18 +495,24 @@ impl IterativeResolver {
         }
     }
 
-    /// Builds the delegation for the NS names of a referral to `delegated_zone`.
+    /// Builds the delegation for the NS names of a referral sent by the servers
+    /// of `queried_zone`.
     ///
     /// Each name is reached through a static override, trusted glue or the NS
-    /// address cache when one of them has its addresses. Any other name is left
-    /// to be resolved when the delegation runs out of addresses, except one whose
-    /// resolution failed recently, which is dropped.
+    /// address cache when one of them has its addresses. Glue is trusted for
+    /// names inside `queried_zone`, the zone the referring servers are
+    /// authoritative for: the `com` servers may supply the address of
+    /// `ns1.example.com` for a delegation to `example.net`, but the
+    /// `example.com` servers may not supply one for `ns1.other.com`.
+    ///
+    /// Any other name is left to be resolved when the delegation runs out of
+    /// addresses, except one whose resolution failed recently, which is
+    /// dropped.
     fn delegation(
         &self,
         ns_names: &[String],
         referral: &DnsMessage,
-        delegated_zone: &str,
-        querying_root: bool,
+        queried_zone: &str,
     ) -> Delegation {
         let mut delegation = Delegation::default();
         for ns_name in ns_names {
@@ -451,7 +522,7 @@ impl IterativeResolver {
                 delegation.addrs.push_back(addr);
                 continue;
             }
-            if trusts_glue(ns_name, delegated_zone, querying_root) {
+            if is_in_bailiwick(ns_name, queried_zone) {
                 let glue = referral.glue_for_ns(ns_name);
                 if !glue.is_empty() {
                     delegation.addrs.extend(glue);
@@ -467,13 +538,23 @@ impl IterativeResolver {
         delegation
     }
 
-    /// Sends `query` to the servers of `delegation` in order and returns the first
-    /// response, resolving the next unresolved NS name whenever the known
-    /// addresses run out.
+    /// Sends `query` to the servers of `delegation`, the one expected to answer
+    /// soonest first, and returns the first response. Resolves the next
+    /// unresolved NS name whenever the known addresses run out, and asks the
+    /// servers that stayed silent again once nothing else is left.
+    ///
+    /// Each server is given the wait its past round trips call for, capped at
+    /// the transport's timeout, so one silent server does not hold the query
+    /// for the full timeout.
     ///
     /// Servers are taken out of `delegation` as they are tried. Every attempt,
     /// failed or not, is charged to `budget`, since each one puts a packet on the
     /// wire. NS names are resolved with one hop fewer than `hops`.
+    ///
+    /// While the delegation has a known address, a few of its unresolved NS
+    /// names are also resolved in the background. A later query then has
+    /// those servers to choose from, instead of staying with the servers that
+    /// came with glue however slowly they answer.
     async fn query_delegation(
         &self,
         query: &[u8],
@@ -481,19 +562,43 @@ impl IterativeResolver {
         hops: u8,
         budget: &mut QueryBudget,
     ) -> Result<Vec<u8>, IterativeResolverError> {
+        let cap = self.transport.timeout;
         let mut last_err = None;
+        let mut silent = Vec::new();
+        let mut retries_left = SILENT_SERVER_RETRIES;
+        delegation.adopt_resolved(&self.ns_addr_cache);
+        if budget.fetches_targets && !delegation.addrs.is_empty() {
+            self.fetch_targets(&delegation.unresolved, hops);
+        }
         loop {
-            if let Some(ns) = delegation.addrs.pop_front() {
+            if let Some(ns) = delegation.take_fastest(&self.server_rtt) {
                 budget.spend_exchange()?;
-                match self.transport.exchange(query, ns).await {
-                    Ok(resp) => return Ok(resp),
-                    Err(e) => last_err = Some(e),
+                let wait = self.server_rtt.timeout(ns, cap);
+                let sent = Instant::now();
+                match self.transport.exchange_within(query, ns, wait).await {
+                    Ok(resp) => {
+                        self.server_rtt.record_reply(ns, sent.elapsed());
+                        return Ok(resp);
+                    }
+                    Err(e) => {
+                        self.server_rtt.record_failure(ns, cap);
+                        // A server given less than the full timeout may only
+                        // have been late; one that got the full timeout, or
+                        // could not be reached, is not asked again.
+                        if e.kind() == io::ErrorKind::TimedOut && wait < cap {
+                            silent.push(ns);
+                        }
+                        last_err = Some(e);
+                    }
                 }
             } else if let Some(ns_name) = delegation.unresolved.pop_front() {
                 if let Some(lookup_hops) = hops.checked_sub(1) {
                     let addrs = self.resolve_ns_addrs(&ns_name, lookup_hops, budget).await;
                     delegation.addrs.extend(addrs);
                 }
+            } else if !silent.is_empty() && retries_left > 0 {
+                retries_left -= 1;
+                delegation.addrs.extend(silent.drain(..));
             } else {
                 break;
             }
@@ -505,6 +610,44 @@ impl IterativeResolver {
             Some(e) => IterativeResolverError::AllFailed(e),
             None => IterativeResolverError::NoNameservers,
         })
+    }
+
+    /// Starts background lookups of up to [`TARGET_FETCHES_PER_USE`] of
+    /// `ns_names` that no other lookup is resolving, storing what they find in
+    /// the NS address cache. Each lookup runs on its own small budget, which
+    /// starts no further background lookups.
+    fn fetch_targets(&self, ns_names: &VecDeque<String>, hops: u8) {
+        let Some(lookup_hops) = hops.checked_sub(1) else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut pending = self
+            .target_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let names: Vec<String> = ns_names
+            .iter()
+            .filter(|ns_name| !pending.contains(ns_name.as_str()))
+            .take(TARGET_FETCHES_PER_USE)
+            .cloned()
+            .collect();
+        for ns_name in names {
+            pending.insert(ns_name.clone());
+            let resolver = self.clone();
+            runtime.spawn(async move {
+                let mut budget = QueryBudget::for_target_fetch();
+                resolver
+                    .resolve_ns_addrs(&ns_name, lookup_hops, &mut budget)
+                    .await;
+                resolver
+                    .target_fetches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&ns_name);
+            });
+        }
     }
 
     /// Returns the addresses of a name server name, from the NS address cache or
@@ -772,21 +915,20 @@ pub(crate) fn build_iterative_query(qname: &str, qtype: RecordType) -> Option<Ve
     Some(buf)
 }
 
-/// Returns true iff `ns_name` is within (or equal to) `delegated_zone`.
+/// Returns true iff `ns_name` is within (or equal to) `zone`.
 ///
-/// This is the strict in-bailiwick check required to safely use additional
-/// section records as glue. Accepting out-of-bailiwick records as glue would
-/// allow a malicious authoritative server to inject poison A records for
-/// unrelated domains into the resolver's lookup path.
+/// Glue is safe to use only from servers whose zone contains the name, since
+/// accepting it from anywhere else would let a server inject poisoned
+/// addresses for unrelated domains into the resolver's lookup path.
 ///
 /// Examples:
-///   `ns1.example.com` in `example.com` → true  (in-bailiwick)
-///   `ns1.example.com` in `com`         → true  (subdomain of delegated zone)
-///   `ns1.other.com`   in `example.com` → false (out-of-bailiwick)
+///   `ns1.example.com` in `example.com` → true
+///   `ns1.example.com` in `com`         → true
+///   `ns1.other.com`   in `example.com` → false
 ///   `any`             in `.`           → true  (root contains everything)
-pub(crate) fn is_in_bailiwick(ns_name: &str, delegated_zone: &str) -> bool {
+pub(crate) fn is_in_bailiwick(ns_name: &str, zone: &str) -> bool {
     let ns = ns_name.to_ascii_lowercase();
-    let zone = delegated_zone.to_ascii_lowercase();
+    let zone = zone.to_ascii_lowercase();
     // Root zone contains every name.
     if zone == "." || zone.is_empty() {
         return true;
@@ -829,23 +971,6 @@ fn referral_ttl(referral: &DnsMessage, zone: &str) -> Duration {
 
 /// Whether glue for `ns_name` in a referral to `delegated_zone` may be trusted.
 ///
-/// Glue is trusted when the NS name is in-bailiwick, which rules out a
-/// compromised or malicious zone injecting a poisoned address for some
-/// unrelated sibling name via its additional section.
-///
-/// `querying_root` is the one documented exception: the real root's referral
-/// to a TLD (e.g. "com") legitimately carries glue for that TLD's own
-/// nameservers (e.g. `l.gtld-servers.net`, out-of-bailiwick under "net").
-/// That glue is not optional in practice: resolving those names iteratively
-/// instead means walking back through "net" to a delegation for
-/// "gtld-servers.net" whose own servers (under nstld.com) circle back
-/// through "com", which never converges. Every iterative resolver relies on
-/// root-supplied glue to bootstrap the TLD infrastructure, since the root is
-/// already the trust anchor for everything below it.
-pub(crate) fn trusts_glue(ns_name: &str, delegated_zone: &str, querying_root: bool) -> bool {
-    querying_root || is_in_bailiwick(ns_name, delegated_zone)
-}
-
 /// Overwrites the TXID in `response` with the one from `orig_request`.
 ///
 /// All iterative queries use random TXIDs internally; this restores the original
@@ -1195,9 +1320,8 @@ mod tests {
     fn glue_out_of_bailiwick_is_ignored_below_root() {
         // A referral from "example.com" to "ns1.other.com" (out-of-bailiwick).
         // The additional section contains a poisoned A record for "ns1.other.com".
-        // Below the root, is_in_bailiwick must return false, so this glue must
-        // never be used: only the root's own referrals get the TLD-bootstrap
-        // exception (see `querying_root` in resolve_iteratively_inner).
+        // When the example.com servers send it, is_in_bailiwick must return
+        // false, so this glue is never used.
         let delegated_zone = "example.com";
         let ns_name = "ns1.other.com";
 
@@ -1223,23 +1347,26 @@ mod tests {
     }
 
     #[test]
-    fn trusts_glue_rejects_out_of_bailiwick_below_root() {
-        // A non-root referral (e.g. "example.com" delegating to a sibling
-        // domain's NS) must not trust out-of-bailiwick glue.
-        assert!(!trusts_glue("ns1.other.com", "example.com", false));
-    }
+    fn glue_is_trusted_for_names_inside_the_referring_zone() {
+        let resolver = IterativeResolver::default();
+        let ns_name = "ns1.other.test".to_string();
+        let msg = make_msg(
+            ResponseCode::NoError,
+            vec![],
+            vec![ns_rr("example.test", &ns_name)],
+            vec![a_rr(&ns_name, [192, 0, 2, 53])],
+        );
 
-    #[test]
-    fn trusts_glue_accepts_in_bailiwick_below_root() {
-        assert!(trusts_glue("ns1.example.com", "example.com", false));
-    }
+        let from_parent = resolver.delegation(std::slice::from_ref(&ns_name), &msg, "test");
+        assert_eq!(
+            Vec::from(from_parent.addrs),
+            vec!["192.0.2.53:53".parse::<SocketAddr>().unwrap()]
+        );
 
-    #[test]
-    fn trusts_glue_accepts_out_of_bailiwick_from_root() {
-        // The root's referral to "com" legitimately carries glue for
-        // l.gtld-servers.net, which lives under "net". This is the
-        // TLD-bootstrap exception: trusted only because it came from root.
-        assert!(trusts_glue("l.gtld-servers.net", "com", true));
+        let from_sibling =
+            resolver.delegation(std::slice::from_ref(&ns_name), &msg, "example.test");
+        assert!(from_sibling.addrs.is_empty());
+        assert_eq!(Vec::from(from_sibling.unresolved), vec![ns_name]);
     }
 
     #[test]
@@ -1356,6 +1483,123 @@ mod tests {
 
         assert_eq!(root_queries.load(Ordering::SeqCst), 1);
         assert_eq!(leaf_queries.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn glue_less_name_servers_are_resolved_in_the_background() {
+        let (root, _) = spawn_server(|q, _| {
+            let question = &q.questions[0];
+            if question.name.to_string().starts_with("ns2.other.test") {
+                let answers = if question.record_type == RecordType::A {
+                    vec![a_rr("ns2.other.test", [192, 0, 2, 53])]
+                } else {
+                    vec![]
+                };
+                make_msg(ResponseCode::NoError, answers, vec![], vec![])
+            } else {
+                make_msg(
+                    ResponseCode::NoError,
+                    vec![],
+                    vec![
+                        ns_rr("example.test", "ns1.example.test"),
+                        ns_rr("example.test", "ns2.other.test"),
+                    ],
+                    vec![],
+                )
+            }
+        })
+        .await;
+        let (leaf, _) = spawn_server(|q, _| answer_for(q)).await;
+        let resolver = IterativeResolver::default()
+            .with_root_hints(vec![root])
+            .with_ns_addrs([("ns1.example.test", leaf)]);
+
+        assert!(resolve(&resolver, 1, "a.example.test").await.is_some());
+        // The query was answered by the pinned server without waiting for the
+        // glue-less name, whose lookup finishes on its own.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !resolver.target_fetches.lock().unwrap().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let ns2: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        assert!(matches!(
+            resolver.ns_addr_cache.lookup("ns2.other.test"),
+            NsAddrLookup::Addrs(addrs) if addrs == vec![ns2]
+        ));
+        let mut delegation =
+            Delegation::from(resolver.delegations.closest("x.example.test").unwrap());
+        delegation.adopt_resolved(&resolver.ns_addr_cache);
+        assert!(delegation.addrs.contains(&ns2));
+        assert!(delegation.unresolved.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ds_query_for_a_cached_zone_goes_to_the_parent_servers() {
+        use std::sync::atomic::Ordering;
+        let (root, root_queries) = spawn_server(|q, _| {
+            if q.questions[0].record_type == RecordType::DS {
+                let ds = DnsResourceRecord::new(
+                    Domain::new("example.test"),
+                    RecordType::DS,
+                    RecordClass::IN,
+                    300,
+                    vec![0, 1, 13, 2],
+                );
+                make_msg(ResponseCode::NoError, vec![ds], vec![], vec![])
+            } else {
+                referral_to_example_test()
+            }
+        })
+        .await;
+        let (leaf, leaf_queries) = spawn_server(|q, _| answer_for(q)).await;
+        let resolver = IterativeResolver::default()
+            .with_root_hints(vec![root])
+            .with_ns_addrs([("ns1.example.test", leaf)]);
+        assert!(resolve(&resolver, 1, "a.example.test").await.is_some());
+
+        let query = DnsMessage::query(2, "example.test", RecordType::DS).to_bytes();
+        let raw = resolver.forward_inner(&query).await.expect("answer");
+        let msg = DnsMessage::from_bytes(&raw).unwrap();
+
+        assert_eq!(msg.answers[0].record_type, RecordType::DS);
+        assert_eq!(root_queries.load(Ordering::SeqCst), 2);
+        assert_eq!(leaf_queries.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn silent_server_is_skipped_quickly_and_then_asked_last() {
+        use std::sync::atomic::Ordering;
+        let (root, _) = spawn_server(|_, _| {
+            make_msg(
+                ResponseCode::NoError,
+                vec![],
+                vec![
+                    ns_rr("example.test", "ns1.example.test"),
+                    ns_rr("example.test", "ns2.example.test"),
+                ],
+                vec![],
+            )
+        })
+        .await;
+        // Bound but never read, as a server that drops every query.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (leaf, leaf_queries) = spawn_server(|q, _| answer_for(q)).await;
+        let resolver = IterativeResolver::default()
+            .with_root_hints(vec![root])
+            .with_ns_addrs([
+                ("ns1.example.test", silent.local_addr().unwrap()),
+                ("ns2.example.test", leaf),
+            ]);
+
+        let started = Instant::now();
+        assert!(resolve(&resolver, 1, "a.example.test").await.is_some());
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let started = Instant::now();
+        assert!(resolve(&resolver, 2, "b.example.test").await.is_some());
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(leaf_queries.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

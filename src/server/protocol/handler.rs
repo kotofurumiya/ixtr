@@ -150,6 +150,7 @@ impl<R: Resolve> QueryHandler<R> {
                 without_proof,
                 state,
                 elapsed_secs,
+                ..
             } => {
                 let wire = match without_proof {
                     Some(w) if !request.dnssec_ok() => w,
@@ -535,6 +536,7 @@ mod tests {
             without_proof: None,
             state: Default::default(),
             elapsed_secs: 0,
+            prefetch: false,
         };
 
         let response_bytes = handler
@@ -558,6 +560,7 @@ mod tests {
             validation_state: ValidationState::Indeterminate,
             soa: None,
             elapsed_secs: 0,
+            prefetch: false,
         };
         let response_bytes = handler
             .handle(&msg, cache_hit, Transport::Udp)
@@ -579,6 +582,7 @@ mod tests {
             validation_state: ValidationState::Indeterminate,
             soa: None,
             elapsed_secs: 0,
+            prefetch: false,
         };
         let response_bytes = handler
             .handle(&msg, cache_hit, Transport::Udp)
@@ -970,6 +974,7 @@ mod tests {
             without_proof: None,
             state: ValidationState::Secure,
             elapsed_secs: 0,
+            prefetch: false,
         };
 
         let bytes = handler
@@ -1006,6 +1011,7 @@ mod tests {
             without_proof: None,
             state: ValidationState::Bogus,
             elapsed_secs: 0,
+            prefetch: false,
         };
 
         let bytes = handler

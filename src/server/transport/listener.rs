@@ -68,7 +68,7 @@ use std::time::Duration;
 
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
-use tokio::time::{MissedTickBehavior, interval, timeout};
+use tokio::time::timeout;
 
 use crate::dns::dns_message::wire::RawDnsWire;
 use crate::server::context::AppContext;
@@ -82,8 +82,6 @@ use crate::server::transport::tcp::{TcpAcceptor, TcpConnection};
 use crate::server::transport::udp::{UdpSendHandle, UdpTransport};
 use crate::utils::logger::{LogLevel, LogRecord};
 use crate::utils::time::Clock;
-
-const SHUTDOWN_POLL_MS: u64 = 100;
 
 /// Contract for a DNS transport listener.
 ///
@@ -339,7 +337,7 @@ impl<C: Clock> TcpServer<C> {
 }
 
 impl<C: Clock> DnsListener for TcpServer<C> {
-    async fn serve(self, shutdown: watch::Receiver<bool>) {
+    async fn serve(self, mut shutdown: watch::Receiver<bool>) {
         let TcpServer {
             processor,
             mut acceptor,
@@ -350,15 +348,12 @@ impl<C: Clock> DnsListener for TcpServer<C> {
             ctx,
         } = self;
         let sem = Arc::new(Semaphore::new(budget));
-        let mut ticker = interval(Duration::from_millis(SHUTDOWN_POLL_MS));
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
         let mut conns: JoinSet<()> = JoinSet::new();
 
         loop {
             tokio::select! {
                 biased;
-                _ = ticker.tick() => {
+                _ = shutdown.changed() => {
                     if *shutdown.borrow() { break; }
                 }
                 result = acceptor.accept() => {

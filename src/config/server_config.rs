@@ -100,13 +100,16 @@ pub struct UdpConfig {
     /// Bind port for the UDP listener.
     pub bind_port: u16,
     /// UDP serving threads, one socket each, and runtime worker threads for
-    /// TCP and the other listeners.
+    /// TCP and the other listeners. Defaults to the number of CPUs the
+    /// process may run on.
     pub worker_threads: usize,
     /// Maximum UDP queries processed at once outside the receive loop,
     /// across all UDP workers. Fastpath cache hits are not counted.
     pub concurrent_max: usize,
     /// Maximum queries per second accepted from a single source, an IPv4
-    /// address or an IPv6 /64 (0 = disabled).
+    /// address or an IPv6 /64 (0 = disabled, the default). One source may be
+    /// a whole network behind a DNS-relaying router, so any limit has to
+    /// allow for the bursts of every device on it at once.
     pub rate_limit_per_sec: u32,
     /// Every Nth over-limit UDP query is answered with an empty truncated
     /// reply so the client can retry over TCP (0 = drop every over-limit query).
@@ -115,13 +118,15 @@ pub struct UdpConfig {
 
 impl Default for UdpConfig {
     fn default() -> Self {
-        let worker_threads = 4;
+        // Counts the CPUs this process is allowed to use (affinity and cgroup
+        // quota included), so a container limited to 2 CPUs gets 2 threads.
+        let worker_threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         Self {
             bind_host: "127.0.0.1".to_string(),
             bind_port: 53,
             worker_threads,
             concurrent_max: 4096,
-            rate_limit_per_sec: 100,
+            rate_limit_per_sec: 0,
             rate_limit_slip: 2,
         }
     }
@@ -839,7 +844,8 @@ mod tests {
             );
         });
 
-        // IXTR_DNS_RATE_LIMIT_IP_RPS - zero is valid (disabled)
+        // IXTR_DNS_RATE_LIMIT_IP_RPS: default 0 (disabled)
+        assert_eq!(IxtrServerConfig::default().udp.rate_limit_per_sec, 0);
         with_var("IXTR_DNS_RATE_LIMIT_IP_RPS", "0", || {
             assert_eq!(IxtrServerConfig::from_env(|_| {}).udp.rate_limit_per_sec, 0);
         });

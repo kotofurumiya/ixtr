@@ -7,6 +7,7 @@ pub mod inflight;
 pub mod iterative;
 pub(crate) mod ns_addr_cache;
 pub mod root_hints;
+pub(crate) mod server_rtt;
 pub(crate) mod transport;
 
 pub use fake::FakeResolver;

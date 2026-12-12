@@ -101,6 +101,7 @@ fn bench_handler_hit_rate(c: &mut Criterion, hit_pct: u8) {
                         without_proof: None,
                         state: ValidationState::Indeterminate,
                         elapsed_secs: 0,
+                        prefetch: false,
                     }
                 } else {
                     LookupResult::Miss
