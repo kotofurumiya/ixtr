@@ -325,9 +325,6 @@ impl IterativeResolver {
         // Set while `nameservers` still holds a cached delegation that has not
         // produced a usable response, so a stale entry can be dropped.
         let mut unconfirmed_cut = cached.as_ref().map(|c| c.zone.clone());
-        // True only while `nameservers` still holds the root hints. Used to
-        // grant root referrals the TLD-bootstrap glue exception below.
-        let mut querying_root = cached.is_none();
         let mut nameservers = match cached {
             Some(c) => Delegation::from(c),
             None => Delegation::from_addrs(self.roots.addrs()),
@@ -357,7 +354,6 @@ impl IterativeResolver {
                         self.delegations.evict(&cut);
                     }
                     zone = ".".to_string();
-                    querying_root = true;
                     nameservers = Delegation::from_addrs(self.roots.addrs());
                     continue;
                 }
@@ -409,7 +405,7 @@ impl IterativeResolver {
                         return Err(IterativeResolverError::NoNameservers);
                     }
 
-                    let next = self.delegation(&ns_names, &msg, &delegated_zone, querying_root);
+                    let next = self.delegation(&ns_names, &msg, &zone);
                     if next.is_empty() {
                         return Err(IterativeResolverError::NoNameservers);
                     }
@@ -427,7 +423,6 @@ impl IterativeResolver {
                     zone = delegated_zone;
                     unconfirmed_cut = None;
                     nameservers = next;
-                    querying_root = false;
                 }
                 Classification::Error => {
                     // Non-actionable response; try the next name server on the next iteration.
@@ -438,18 +433,24 @@ impl IterativeResolver {
         }
     }
 
-    /// Builds the delegation for the NS names of a referral to `delegated_zone`.
+    /// Builds the delegation for the NS names of a referral sent by the servers
+    /// of `queried_zone`.
     ///
     /// Each name is reached through a static override, trusted glue or the NS
-    /// address cache when one of them has its addresses. Any other name is left
-    /// to be resolved when the delegation runs out of addresses, except one whose
-    /// resolution failed recently, which is dropped.
+    /// address cache when one of them has its addresses. Glue is trusted for
+    /// names inside `queried_zone`, the zone the referring servers are
+    /// authoritative for: the `com` servers may supply the address of
+    /// `ns1.example.com` for a delegation to `example.net`, but the
+    /// `example.com` servers may not supply one for `ns1.other.com`.
+    ///
+    /// Any other name is left to be resolved when the delegation runs out of
+    /// addresses, except one whose resolution failed recently, which is
+    /// dropped.
     fn delegation(
         &self,
         ns_names: &[String],
         referral: &DnsMessage,
-        delegated_zone: &str,
-        querying_root: bool,
+        queried_zone: &str,
     ) -> Delegation {
         let mut delegation = Delegation::default();
         for ns_name in ns_names {
@@ -459,7 +460,7 @@ impl IterativeResolver {
                 delegation.addrs.push_back(addr);
                 continue;
             }
-            if trusts_glue(ns_name, delegated_zone, querying_root) {
+            if is_in_bailiwick(ns_name, queried_zone) {
                 let glue = referral.glue_for_ns(ns_name);
                 if !glue.is_empty() {
                     delegation.addrs.extend(glue);
@@ -780,21 +781,20 @@ pub(crate) fn build_iterative_query(qname: &str, qtype: RecordType) -> Option<Ve
     Some(buf)
 }
 
-/// Returns true iff `ns_name` is within (or equal to) `delegated_zone`.
+/// Returns true iff `ns_name` is within (or equal to) `zone`.
 ///
-/// This is the strict in-bailiwick check required to safely use additional
-/// section records as glue. Accepting out-of-bailiwick records as glue would
-/// allow a malicious authoritative server to inject poison A records for
-/// unrelated domains into the resolver's lookup path.
+/// Glue is safe to use only from servers whose zone contains the name, since
+/// accepting it from anywhere else would let a server inject poisoned
+/// addresses for unrelated domains into the resolver's lookup path.
 ///
 /// Examples:
-///   `ns1.example.com` in `example.com` → true  (in-bailiwick)
-///   `ns1.example.com` in `com`         → true  (subdomain of delegated zone)
-///   `ns1.other.com`   in `example.com` → false (out-of-bailiwick)
+///   `ns1.example.com` in `example.com` → true
+///   `ns1.example.com` in `com`         → true
+///   `ns1.other.com`   in `example.com` → false
 ///   `any`             in `.`           → true  (root contains everything)
-pub(crate) fn is_in_bailiwick(ns_name: &str, delegated_zone: &str) -> bool {
+pub(crate) fn is_in_bailiwick(ns_name: &str, zone: &str) -> bool {
     let ns = ns_name.to_ascii_lowercase();
-    let zone = delegated_zone.to_ascii_lowercase();
+    let zone = zone.to_ascii_lowercase();
     // Root zone contains every name.
     if zone == "." || zone.is_empty() {
         return true;
@@ -837,23 +837,6 @@ fn referral_ttl(referral: &DnsMessage, zone: &str) -> Duration {
 
 /// Whether glue for `ns_name` in a referral to `delegated_zone` may be trusted.
 ///
-/// Glue is trusted when the NS name is in-bailiwick, which rules out a
-/// compromised or malicious zone injecting a poisoned address for some
-/// unrelated sibling name via its additional section.
-///
-/// `querying_root` is the one documented exception: the real root's referral
-/// to a TLD (e.g. "com") legitimately carries glue for that TLD's own
-/// nameservers (e.g. `l.gtld-servers.net`, out-of-bailiwick under "net").
-/// That glue is not optional in practice: resolving those names iteratively
-/// instead means walking back through "net" to a delegation for
-/// "gtld-servers.net" whose own servers (under nstld.com) circle back
-/// through "com", which never converges. Every iterative resolver relies on
-/// root-supplied glue to bootstrap the TLD infrastructure, since the root is
-/// already the trust anchor for everything below it.
-pub(crate) fn trusts_glue(ns_name: &str, delegated_zone: &str, querying_root: bool) -> bool {
-    querying_root || is_in_bailiwick(ns_name, delegated_zone)
-}
-
 /// Overwrites the TXID in `response` with the one from `orig_request`.
 ///
 /// All iterative queries use random TXIDs internally; this restores the original
@@ -1203,9 +1186,8 @@ mod tests {
     fn glue_out_of_bailiwick_is_ignored_below_root() {
         // A referral from "example.com" to "ns1.other.com" (out-of-bailiwick).
         // The additional section contains a poisoned A record for "ns1.other.com".
-        // Below the root, is_in_bailiwick must return false, so this glue must
-        // never be used: only the root's own referrals get the TLD-bootstrap
-        // exception (see `querying_root` in resolve_iteratively_inner).
+        // When the example.com servers send it, is_in_bailiwick must return
+        // false, so this glue is never used.
         let delegated_zone = "example.com";
         let ns_name = "ns1.other.com";
 
@@ -1231,23 +1213,26 @@ mod tests {
     }
 
     #[test]
-    fn trusts_glue_rejects_out_of_bailiwick_below_root() {
-        // A non-root referral (e.g. "example.com" delegating to a sibling
-        // domain's NS) must not trust out-of-bailiwick glue.
-        assert!(!trusts_glue("ns1.other.com", "example.com", false));
-    }
+    fn glue_is_trusted_for_names_inside_the_referring_zone() {
+        let resolver = IterativeResolver::default();
+        let ns_name = "ns1.other.test".to_string();
+        let msg = make_msg(
+            ResponseCode::NoError,
+            vec![],
+            vec![ns_rr("example.test", &ns_name)],
+            vec![a_rr(&ns_name, [192, 0, 2, 53])],
+        );
 
-    #[test]
-    fn trusts_glue_accepts_in_bailiwick_below_root() {
-        assert!(trusts_glue("ns1.example.com", "example.com", false));
-    }
+        let from_parent = resolver.delegation(std::slice::from_ref(&ns_name), &msg, "test");
+        assert_eq!(
+            Vec::from(from_parent.addrs),
+            vec!["192.0.2.53:53".parse::<SocketAddr>().unwrap()]
+        );
 
-    #[test]
-    fn trusts_glue_accepts_out_of_bailiwick_from_root() {
-        // The root's referral to "com" legitimately carries glue for
-        // l.gtld-servers.net, which lives under "net". This is the
-        // TLD-bootstrap exception: trusted only because it came from root.
-        assert!(trusts_glue("l.gtld-servers.net", "com", true));
+        let from_sibling =
+            resolver.delegation(std::slice::from_ref(&ns_name), &msg, "example.test");
+        assert!(from_sibling.addrs.is_empty());
+        assert_eq!(Vec::from(from_sibling.unresolved), vec![ns_name]);
     }
 
     #[test]
