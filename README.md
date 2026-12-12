@@ -180,9 +180,9 @@ Compose.
 | `IXTR_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, `error` (case-insensitive) |
 | `IXTR_DNS_BIND_HOST` | `127.0.0.1` | IP address to bind the DNS server to |
 | `IXTR_DNS_BIND_PORT` | `53` | Port the DNS server listens on |
-| `IXTR_DNS_MAX_THREADS` | `4` | UDP serving threads, each with its own socket, and the worker threads that serve TCP |
+| `IXTR_DNS_MAX_THREADS` | CPU count | UDP serving threads, each with its own socket, and the worker threads that serve TCP. The default is the number of CPUs the process may use, counting CPU affinity and cgroup quotas |
 | `IXTR_DNS_ENABLE_ANY_QUERY` | `false` | Enable QTYPE=ANY queries (disabled per RFC 8482) |
-| `IXTR_DNS_RATE_LIMIT_IP_RPS` | `100` | Max queries per second per source (an IPv4 address or an IPv6 /64), counted for every UDP datagram and every TCP message; `0` disables rate limiting |
+| `IXTR_DNS_RATE_LIMIT_IP_RPS` | `0` | Max queries per second per source (an IPv4 address or an IPv6 /64), counted for every UDP datagram and every TCP message; `0` disables rate limiting. Off by default because a router that relays DNS for a whole network is one source, and one page load can send over 100 queries in a second. Set it when the server is reachable from untrusted networks |
 | `IXTR_DNS_RATE_LIMIT_SLIP` | `2` | Every Nth over-limit UDP query gets an empty truncated reply so the client retries over TCP; the rest are dropped. `0` drops them all. Over-limit TCP connections are closed |
 | `IXTR_RESOLVER_MODE` | `off` | Resolution strategy: `off` (disabled), `forwarding` (delegate to upstream), or `iterative` (walk NS from root hints) |
 | `IXTR_RESOLVER_CACHE_ENABLE` | `true` | Cache resolver responses (positive and negative); applies to all resolver modes |

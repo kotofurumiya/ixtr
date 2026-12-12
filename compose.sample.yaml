@@ -15,13 +15,13 @@ services:
       # IXTR_DNS_ENABLE_ANY_QUERY: "false"  # RFC 8482 deprecated QTYPE=ANY; raises amplification risk
 
       # Rate limiting (counts every UDP datagram and every TCP message)
-      # IXTR_DNS_RATE_LIMIT_IP_RPS: "100"  # queries/sec per IPv4 address or IPv6 /64; 0 = unlimited
+      # IXTR_DNS_RATE_LIMIT_IP_RPS: "0"    # queries/sec per IPv4 address or IPv6 /64; 0 = unlimited (default)
       # IXTR_DNS_RATE_LIMIT_SLIP: "2"      # every Nth over-limit UDP query gets a truncated reply; 0 = drop all
 
       # UDP transport
       IXTR_DNS_BIND_HOST: "0.0.0.0"
       IXTR_DNS_BIND_PORT: "53"
-      # IXTR_DNS_MAX_THREADS: "4"          # worker threads for DNS listeners
+      # IXTR_DNS_MAX_THREADS: "4"          # worker threads for DNS listeners; defaults to the CPU count
       # IXTR_UDP_CONCURRENT_MAX: "4096"    # max UDP queries processed outside the receive loop
       # IXTR_UDP_READ_TIMEOUT_MS: "500"    # UDP read timeout
       # IXTR_UDP_SEND_WORKERS: "2"         # auto = (threads / 2).max(1)
