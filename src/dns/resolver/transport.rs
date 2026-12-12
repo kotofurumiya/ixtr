@@ -66,6 +66,19 @@ impl DnsTransport {
     /// A random TXID is used for the upstream query; the caller's original TXID
     /// is restored in the returned response.
     pub async fn exchange(&self, request: &[u8], target: SocketAddr) -> io::Result<Vec<u8>> {
+        self.exchange_within(request, target, self.timeout).await
+    }
+
+    /// Like [`DnsTransport::exchange`], but waits at most `wait` for each UDP
+    /// reply instead of the configured timeout. A TCP retry after a truncated
+    /// reply still uses the configured timeout, since it needs a handshake
+    /// first.
+    pub async fn exchange_within(
+        &self,
+        request: &[u8],
+        target: SocketAddr,
+        wait: Duration,
+    ) -> io::Result<Vec<u8>> {
         if request.len() < 2 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -84,12 +97,12 @@ impl DnsTransport {
         let sock = &socket.sock;
 
         sock.send(&fwd_req).await?;
-        let buf = Self::recv_reply(sock, INITIAL_BUF_SIZE, &fwd_req, self.timeout).await?;
+        let buf = Self::recv_reply(sock, INITIAL_BUF_SIZE, &fwd_req, wait).await?;
 
         // Buffer completely filled: possible OS truncation; resend for full response.
         let buf = if buf.len() == INITIAL_BUF_SIZE {
             sock.send(&fwd_req).await?;
-            Self::recv_reply(sock, MAX_BUF_SIZE, &fwd_req, self.timeout).await?
+            Self::recv_reply(sock, MAX_BUF_SIZE, &fwd_req, wait).await?
         } else {
             buf
         };

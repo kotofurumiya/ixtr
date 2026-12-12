@@ -1,9 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::dns::dns_message::{
     DnsHeader, DnsMessage, DnsQuestion, DnsResourceRecord, Domain, RecordClass, RecordType,
@@ -15,6 +16,7 @@ use super::delegation_cache::{CachedDelegation, DelegationCache};
 use super::inflight::{CoalesceKey, CoalesceRole, DEFAULT_FAILURE_BACKOFF, InflightTracker};
 use super::ns_addr_cache::{NsAddrCache, NsAddrLookup};
 use super::root_hints::{RootHintStore, store_with_addrs};
+use super::server_rtt::ServerRtt;
 use super::transport::DnsTransport;
 use crate::utils::backoff::ExponentialBackoff;
 
@@ -30,6 +32,11 @@ const MAX_EXCHANGES_PER_QUERY: u16 = 100;
 /// `max-ns-address-qperq`, the NXNSAttack mitigation
 /// (https://www.nxnsattack.com/).
 const MAX_NS_LOOKUPS_PER_QUERY: u8 = 10;
+
+/// How many more times the servers of a delegation that stayed silent are
+/// asked once every server has been tried. Each round waits twice as long
+/// for each of them, as RFC 6298 §5.5 backs off a retransmission timer.
+const SILENT_SERVER_RETRIES: u8 = 2;
 
 /// Errors produced during iterative DNS resolution.
 #[derive(Debug, thiserror::Error)]
@@ -121,6 +128,13 @@ impl Delegation {
     fn is_empty(&self) -> bool {
         self.addrs.is_empty() && self.unresolved.is_empty()
     }
+
+    /// Takes the known address expected to answer soonest, the earliest
+    /// listed among equals.
+    fn take_fastest(&mut self, rtt: &ServerRtt, cap: Duration) -> Option<SocketAddr> {
+        let i = (0..self.addrs.len()).min_by_key(|&i| rtt.timeout(self.addrs[i], cap))?;
+        self.addrs.remove(i)
+    }
 }
 
 impl From<CachedDelegation> for Delegation {
@@ -151,6 +165,7 @@ pub struct IterativeResolver {
     inflight: Arc<InflightTracker>,
     ns_addr_cache: NsAddrCache,
     delegations: DelegationCache,
+    server_rtt: ServerRtt,
     max_hops: u8,
     /// Pins specific NS names to fixed addresses.
     ///
@@ -170,6 +185,7 @@ impl Default for IterativeResolver {
             inflight: Arc::new(InflightTracker::default()),
             ns_addr_cache: NsAddrCache::new(DEFAULT_FAILURE_BACKOFF),
             delegations: DelegationCache::default(),
+            server_rtt: ServerRtt::default(),
             max_hops: DEFAULT_MAX_HOPS,
             ns_addrs: HashMap::new(),
         }
@@ -476,9 +492,14 @@ impl IterativeResolver {
         delegation
     }
 
-    /// Sends `query` to the servers of `delegation` in order and returns the first
-    /// response, resolving the next unresolved NS name whenever the known
-    /// addresses run out.
+    /// Sends `query` to the servers of `delegation`, the one expected to answer
+    /// soonest first, and returns the first response. Resolves the next
+    /// unresolved NS name whenever the known addresses run out, and asks the
+    /// servers that stayed silent again once nothing else is left.
+    ///
+    /// Each server is given the wait its past round trips call for, capped at
+    /// the transport's timeout, so one silent server does not hold the query
+    /// for the full timeout.
     ///
     /// Servers are taken out of `delegation` as they are tried. Every attempt,
     /// failed or not, is charged to `budget`, since each one puts a packet on the
@@ -490,19 +511,39 @@ impl IterativeResolver {
         hops: u8,
         budget: &mut QueryBudget,
     ) -> Result<Vec<u8>, IterativeResolverError> {
+        let cap = self.transport.timeout;
         let mut last_err = None;
+        let mut silent = Vec::new();
+        let mut retries_left = SILENT_SERVER_RETRIES;
         loop {
-            if let Some(ns) = delegation.addrs.pop_front() {
+            if let Some(ns) = delegation.take_fastest(&self.server_rtt, cap) {
                 budget.spend_exchange()?;
-                match self.transport.exchange(query, ns).await {
-                    Ok(resp) => return Ok(resp),
-                    Err(e) => last_err = Some(e),
+                let wait = self.server_rtt.timeout(ns, cap);
+                let sent = Instant::now();
+                match self.transport.exchange_within(query, ns, wait).await {
+                    Ok(resp) => {
+                        self.server_rtt.record_reply(ns, sent.elapsed());
+                        return Ok(resp);
+                    }
+                    Err(e) => {
+                        self.server_rtt.record_failure(ns, cap);
+                        // A server given less than the full timeout may only
+                        // have been late; one that got the full timeout, or
+                        // could not be reached, is not asked again.
+                        if e.kind() == io::ErrorKind::TimedOut && wait < cap {
+                            silent.push(ns);
+                        }
+                        last_err = Some(e);
+                    }
                 }
             } else if let Some(ns_name) = delegation.unresolved.pop_front() {
                 if let Some(lookup_hops) = hops.checked_sub(1) {
                     let addrs = self.resolve_ns_addrs(&ns_name, lookup_hops, budget).await;
                     delegation.addrs.extend(addrs);
                 }
+            } else if !silent.is_empty() && retries_left > 0 {
+                retries_left -= 1;
+                delegation.addrs.extend(silent.drain(..));
             } else {
                 break;
             }
@@ -1382,6 +1423,41 @@ mod tests {
         assert_eq!(msg.answers[0].record_type, RecordType::DS);
         assert_eq!(root_queries.load(Ordering::SeqCst), 2);
         assert_eq!(leaf_queries.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn silent_server_is_skipped_quickly_and_then_asked_last() {
+        use std::sync::atomic::Ordering;
+        let (root, _) = spawn_server(|_, _| {
+            make_msg(
+                ResponseCode::NoError,
+                vec![],
+                vec![
+                    ns_rr("example.test", "ns1.example.test"),
+                    ns_rr("example.test", "ns2.example.test"),
+                ],
+                vec![],
+            )
+        })
+        .await;
+        // Bound but never read, as a server that drops every query.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (leaf, leaf_queries) = spawn_server(|q, _| answer_for(q)).await;
+        let resolver = IterativeResolver::default()
+            .with_root_hints(vec![root])
+            .with_ns_addrs([
+                ("ns1.example.test", silent.local_addr().unwrap()),
+                ("ns2.example.test", leaf),
+            ]);
+
+        let started = Instant::now();
+        assert!(resolve(&resolver, 1, "a.example.test").await.is_some());
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let started = Instant::now();
+        assert!(resolve(&resolver, 2, "b.example.test").await.is_some());
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(leaf_queries.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
