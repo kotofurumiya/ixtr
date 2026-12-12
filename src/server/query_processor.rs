@@ -206,6 +206,9 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
         // upstream resolution gets written back into that same store: "don't cache
         // resolver answers" must never mean "don't serve my own zones".
         let cache_hit: LookupResult = self.resolve_from_store(raw);
+        if cache_hit.prefetch_due() {
+            self.prefetch(raw);
+        }
 
         // Parse the DNS message; produce FORMERR or drop silently on failure.
         let request = match parse_or_result(raw, &*self.ctx.logger, &req_ctx.peer) {
@@ -242,12 +245,26 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
             HandleOutcome::Upstream(wire) => wire,
         };
 
-        let state = self.validate_upstream(&request.questions, &wire).await;
+        let state = self.accept_upstream(&request.questions, &wire).await;
+        QueryResult::Response(
+            self.handler
+                .serve_wire(&wire, &request, state, 0, transport),
+        )
+    }
+
+    /// Validates a fresh upstream response and caches it when caching is on.
+    /// Returns the validation verdict the client reply must carry.
+    async fn accept_upstream(
+        &self,
+        questions: &[DnsQuestion],
+        wire: &RawDnsWire,
+    ) -> ValidationState {
+        let state = self.validate_upstream(questions, wire).await;
         if self.enable_cache
             && let Err(e) = write_upstream_to_cache(
                 &*self.store,
                 wire.as_ref(),
-                &request.questions,
+                questions,
                 state,
                 self.cache_positive_ttl_override,
                 self.cache_negative_ttl_override,
@@ -257,11 +274,35 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
                 .logger
                 .log(LogRecord::new(LogLevel::Warn, e.to_string()));
         }
+        state
+    }
 
-        QueryResult::Response(
-            self.handler
-                .serve_wire(&wire, &request, state, 0, transport),
-        )
+    /// Resolves the query `raw` again in the background and caches the
+    /// answer, replacing an entry that is about to expire. Nothing happens
+    /// without a resolver, with caching off, or outside a tokio runtime.
+    fn prefetch(&self, raw: &[u8]) {
+        if !self.enable_cache || !self.handler.has_resolver() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Ok(request) = DnsMessage::from_bytes(raw) else {
+            return;
+        };
+        let processor = self.clone();
+        runtime.spawn(async move {
+            // A cache miss sends the question upstream. Any reply other than a
+            // fresh upstream answer (SERVFAIL after a failed lookup, say) leaves
+            // the current entry to expire as it would have without prefetch.
+            if let HandleOutcome::Upstream(wire) = processor
+                .handler
+                .handle(&request, LookupResult::Miss, Transport::Udp)
+                .await
+            {
+                processor.accept_upstream(&request.questions, &wire).await;
+            }
+        });
     }
 
     /// Determines the DNSSEC state of a fresh upstream response.
@@ -386,10 +427,14 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
             without_proof,
             state,
             elapsed_secs,
+            prefetch,
         } = self.store.lookup_wire(raw)
         else {
             return None;
         };
+        if prefetch {
+            self.prefetch(raw);
+        }
         // A query without OPT cannot set DO, so it gets the cached answer without
         // DNSSEC proof records (RFC 4035 §3.2.1).
         let cached = without_proof.unwrap_or(wire);
@@ -576,6 +621,7 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
                 validation_state: ValidationState::Indeterminate,
                 soa,
                 elapsed_secs: 0,
+                prefetch: false,
             };
         }
 
@@ -590,6 +636,7 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
                 validation_state: ValidationState::Indeterminate,
                 soa: self.zone_registry.soa_rr(zone),
                 elapsed_secs: 0,
+                prefetch: false,
             };
         }
 
@@ -602,6 +649,7 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
                 validation_state: ValidationState::Indeterminate,
                 soa: None,
                 elapsed_secs: 0,
+                prefetch: false,
             };
         }
 
@@ -622,6 +670,7 @@ impl<S: DnsStore, R: Resolve, V: DnssecValidator> QueryProcessor<S, R, V> {
                 without_proof: None,
                 state: ValidationState::Indeterminate,
                 elapsed_secs: 0,
+                prefetch: false,
             })
             .unwrap_or(LookupResult::Miss)
     }
@@ -1372,6 +1421,52 @@ mod tests {
             cache_positive_ttl_override: None,
             cache_negative_ttl_override: None,
         }
+    }
+
+    /// A cache hit in the last tenth of an entry's TTL resolves the question
+    /// again in the background, so the entry outlives its first TTL and later
+    /// clients are still answered from the cache.
+    #[tokio::test]
+    async fn hit_near_expiry_refreshes_the_entry_in_the_background() {
+        use crate::server::store::DnsStoreConfig;
+        use crate::utils::time::FakeClock;
+
+        let domain = "prefetch.example.com";
+        let clock = FakeClock::new(0);
+        let store = Arc::new(DnsStoreMemory::with_config(DnsStoreConfig {
+            clock: clock.clone(),
+            max_bytes: 1024 * 1024,
+        }));
+        let logger: Arc<dyn crate::utils::logger::Logger> = Arc::new(NoopLogger);
+        let ctx = Arc::new(AppContext::new(logger));
+        // The upstream answer carries a 300 second TTL.
+        let resolver = FakeResolver::instant(fake_upstream_response(domain, RecordType::A, false));
+        let p = QueryProcessor {
+            zone_registry: Arc::new(ZoneRegistry::new(Arc::clone(&ctx.logger))),
+            handler: Arc::new(QueryHandler::new(Some(resolver), Arc::clone(&ctx.logger))),
+            ctx,
+            store: Arc::clone(&store),
+            traverser: None,
+            validator: Arc::new(NoopDnssecValidator),
+            enable_cache: true,
+            cache_positive_ttl_override: None,
+            cache_negative_ttl_override: None,
+        };
+
+        p.process_query(&build_query(1, domain), Transport::Udp, &peer())
+            .await;
+        clock.set(280_000);
+        assert!(p.wire_fastpath(&build_query(2, domain)).is_some());
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+
+        // Without the refresh, the entry stored at 0 s would be gone at 310 s.
+        clock.set(310_000);
+        let LookupResult::RawWire { elapsed_secs, .. } = store.lookup(domain, RecordType::A) else {
+            panic!("the entry should have been refreshed before it expired");
+        };
+        assert_eq!(elapsed_secs, 30);
     }
 
     #[tokio::test]
