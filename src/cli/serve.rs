@@ -72,6 +72,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             ));
         }
     }
+    // Growing the descriptor table here, before any thread starts, keeps
+    // the first burst of upstream sockets from stalling on table growth.
+    if let Err(e) = fd_limit::reserve_descriptor_table(open_files_needed as u64) {
+        bootstrap_logger.log(LogRecord::new(
+            LogLevel::Warn,
+            format!("could not reserve the descriptor table: {e}"),
+        ));
+    }
 
     // Build the tokio runtime early so we can load root hints asynchronously before
     // constructing the server.

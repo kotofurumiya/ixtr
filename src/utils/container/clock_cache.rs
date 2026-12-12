@@ -14,8 +14,10 @@ use std::hash::{BuildHasher, Hash, RandomState};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-/// Most shards a cache is split into.
-const MAX_SHARDS: usize = 64;
+/// Most shards a cache is split into. Expiry sweeps hold one shard's write
+/// lock while they walk it, so a large cache needs many small shards to keep
+/// lookups that land on the swept shard from waiting long.
+const MAX_SHARDS: usize = 1024;
 
 /// Least budget a shard gets. A small cache uses fewer shards so that its
 /// budget is not split into pieces too small to hold a typical entry.
@@ -330,7 +332,7 @@ mod tests {
     fn small_budget_uses_one_shard() {
         let cache = ClockCache::<u32, Item>::new(10);
         assert_eq!(cache.shards.len(), 1);
-        let cache = ClockCache::<u32, Item>::new(MIN_SHARD_BUDGET * 1000);
+        let cache = ClockCache::<u32, Item>::new(MIN_SHARD_BUDGET * MAX_SHARDS * 2);
         assert_eq!(cache.shards.len(), MAX_SHARDS);
     }
 
