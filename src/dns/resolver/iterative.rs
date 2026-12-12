@@ -1,9 +1,9 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::dns::dns_message::{
@@ -32,6 +32,16 @@ const MAX_EXCHANGES_PER_QUERY: u16 = 100;
 /// `max-ns-address-qperq`, the NXNSAttack mitigation
 /// (https://www.nxnsattack.com/).
 const MAX_NS_LOOKUPS_PER_QUERY: u8 = 10;
+
+/// How many glue-less NS names of a delegation are resolved in the background
+/// each time a client query uses it while it still has a known address.
+/// Matches the depth-0 entry of Unbound's default `target-fetch-policy`.
+const TARGET_FETCHES_PER_USE: usize = 3;
+
+/// Upper bound on name server exchanges of one background NS address lookup,
+/// enough to walk from the root to a name server's zone and ask for both
+/// address types.
+const TARGET_FETCH_EXCHANGES: u16 = 16;
 
 /// How many more times the servers of a delegation that stayed silent are
 /// asked once every server has been tried. Each round waits twice as long
@@ -65,6 +75,10 @@ pub enum IterativeResolverError {
 struct QueryBudget {
     exchanges_left: u16,
     ns_lookups_left: u8,
+    /// Whether delegations used by this query may start background lookups
+    /// of their glue-less NS names. Off for those lookups themselves, so one
+    /// client query starts them at most one level deep.
+    fetches_targets: bool,
 }
 
 impl Default for QueryBudget {
@@ -72,11 +86,23 @@ impl Default for QueryBudget {
         Self {
             exchanges_left: MAX_EXCHANGES_PER_QUERY,
             ns_lookups_left: MAX_NS_LOOKUPS_PER_QUERY,
+            fetches_targets: true,
         }
     }
 }
 
 impl QueryBudget {
+    /// The budget of a background lookup of one NS name's addresses. It is far
+    /// smaller than a client query's, so the lookups a referral can start in
+    /// the background add little to what the client query itself may cost.
+    fn for_target_fetch() -> Self {
+        Self {
+            exchanges_left: TARGET_FETCH_EXCHANGES,
+            ns_lookups_left: 1,
+            fetches_targets: false,
+        }
+    }
+
     /// Takes one name server exchange from the budget.
     fn spend_exchange(&mut self) -> Result<(), IterativeResolverError> {
         self.exchanges_left = self
@@ -107,10 +133,10 @@ impl QueryBudget {
 /// they are tried.
 ///
 /// Names whose addresses are already known (static overrides, trusted glue,
-/// the NS address cache) are tried first. Glue-less names are kept as names and
-/// resolved one at a time, only after every known address has failed, so a
-/// referral listing many glue-less NS names costs one NS address lookup when
-/// the first resolved server answers.
+/// the NS address cache) are tried first. Glue-less names are kept as names.
+/// The query resolves them one at a time, only after every known address has
+/// failed. A few of them are also resolved in the background, so that later
+/// queries can pick among more servers.
 #[derive(Default)]
 struct Delegation {
     addrs: VecDeque<SocketAddr>,
@@ -129,10 +155,24 @@ impl Delegation {
         self.addrs.is_empty() && self.unresolved.is_empty()
     }
 
-    /// Takes the known address expected to answer soonest, the earliest
-    /// listed among equals.
-    fn take_fastest(&mut self, rtt: &ServerRtt, cap: Duration) -> Option<SocketAddr> {
-        let i = (0..self.addrs.len()).min_by_key(|&i| rtt.timeout(self.addrs[i], cap))?;
+    /// Moves the unresolved NS names whose addresses the NS address cache now
+    /// holds into the known addresses, and drops those that failed recently.
+    fn adopt_resolved(&mut self, cache: &NsAddrCache) {
+        self.unresolved
+            .retain(|ns_name| match cache.lookup(ns_name) {
+                NsAddrLookup::Addrs(addrs) => {
+                    self.addrs.extend(addrs);
+                    false
+                }
+                NsAddrLookup::RecentlyFailed => false,
+                NsAddrLookup::Unknown => true,
+            });
+    }
+
+    /// Takes the known address that ranks first, the earliest listed among
+    /// equals.
+    fn take_fastest(&mut self, rtt: &ServerRtt) -> Option<SocketAddr> {
+        let i = (0..self.addrs.len()).min_by_key(|&i| rtt.rank(self.addrs[i]))?;
         self.addrs.remove(i)
     }
 }
@@ -159,19 +199,24 @@ impl From<CachedDelegation> for Delegation {
 ///
 /// The resolver does not manage root hint loading or priming; that is the caller's
 /// responsibility. Pass a pre-loaded [`RootHintStore`] to `new`.
+///
+/// Clones share every cache, so a clone is a handle to the same resolver.
+#[derive(Clone)]
 pub struct IterativeResolver {
     roots: Arc<RootHintStore>,
     transport: DnsTransport,
     inflight: Arc<InflightTracker>,
-    ns_addr_cache: NsAddrCache,
-    delegations: DelegationCache,
-    server_rtt: ServerRtt,
+    ns_addr_cache: Arc<NsAddrCache>,
+    delegations: Arc<DelegationCache>,
+    server_rtt: Arc<ServerRtt>,
+    /// NS names whose addresses a background lookup is resolving now.
+    target_fetches: Arc<Mutex<HashSet<String>>>,
     max_hops: u8,
     /// Pins specific NS names to fixed addresses.
     ///
     /// When non-empty, a matching entry takes priority over in-bailiwick glue
     /// and out-of-bailiwick recursive resolution. Empty in production.
-    ns_addrs: HashMap<String, SocketAddr>,
+    ns_addrs: Arc<HashMap<String, SocketAddr>>,
 }
 
 impl Default for IterativeResolver {
@@ -183,11 +228,12 @@ impl Default for IterativeResolver {
             roots: Arc::new(RootHintStore::new()),
             transport: DnsTransport::default(),
             inflight: Arc::new(InflightTracker::default()),
-            ns_addr_cache: NsAddrCache::new(DEFAULT_FAILURE_BACKOFF),
-            delegations: DelegationCache::default(),
-            server_rtt: ServerRtt::default(),
+            ns_addr_cache: Arc::new(NsAddrCache::new(DEFAULT_FAILURE_BACKOFF)),
+            delegations: Arc::default(),
+            server_rtt: Arc::default(),
+            target_fetches: Arc::default(),
             max_hops: DEFAULT_MAX_HOPS,
-            ns_addrs: HashMap::new(),
+            ns_addrs: Arc::default(),
         }
     }
 }
@@ -215,7 +261,7 @@ impl IterativeResolver {
     pub fn with_failure_backoff(self, failure_backoff: ExponentialBackoff) -> Self {
         Self {
             inflight: Arc::new(InflightTracker::new(failure_backoff)),
-            ns_addr_cache: NsAddrCache::new(failure_backoff),
+            ns_addr_cache: Arc::new(NsAddrCache::new(failure_backoff)),
             ..self
         }
     }
@@ -241,7 +287,7 @@ impl IterativeResolver {
         addrs: impl IntoIterator<Item = (impl Into<String>, SocketAddr)>,
     ) -> Self {
         Self {
-            ns_addrs: addrs.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            ns_addrs: Arc::new(addrs.into_iter().map(|(k, v)| (k.into(), v)).collect()),
             ..self
         }
     }
@@ -504,6 +550,11 @@ impl IterativeResolver {
     /// Servers are taken out of `delegation` as they are tried. Every attempt,
     /// failed or not, is charged to `budget`, since each one puts a packet on the
     /// wire. NS names are resolved with one hop fewer than `hops`.
+    ///
+    /// While the delegation has a known address, a few of its unresolved NS
+    /// names are also resolved in the background. A later query then has
+    /// those servers to choose from, instead of staying with the servers that
+    /// came with glue however slowly they answer.
     async fn query_delegation(
         &self,
         query: &[u8],
@@ -515,8 +566,12 @@ impl IterativeResolver {
         let mut last_err = None;
         let mut silent = Vec::new();
         let mut retries_left = SILENT_SERVER_RETRIES;
+        delegation.adopt_resolved(&self.ns_addr_cache);
+        if budget.fetches_targets && !delegation.addrs.is_empty() {
+            self.fetch_targets(&delegation.unresolved, hops);
+        }
         loop {
-            if let Some(ns) = delegation.take_fastest(&self.server_rtt, cap) {
+            if let Some(ns) = delegation.take_fastest(&self.server_rtt) {
                 budget.spend_exchange()?;
                 let wait = self.server_rtt.timeout(ns, cap);
                 let sent = Instant::now();
@@ -555,6 +610,44 @@ impl IterativeResolver {
             Some(e) => IterativeResolverError::AllFailed(e),
             None => IterativeResolverError::NoNameservers,
         })
+    }
+
+    /// Starts background lookups of up to [`TARGET_FETCHES_PER_USE`] of
+    /// `ns_names` that no other lookup is resolving, storing what they find in
+    /// the NS address cache. Each lookup runs on its own small budget, which
+    /// starts no further background lookups.
+    fn fetch_targets(&self, ns_names: &VecDeque<String>, hops: u8) {
+        let Some(lookup_hops) = hops.checked_sub(1) else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut pending = self
+            .target_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let names: Vec<String> = ns_names
+            .iter()
+            .filter(|ns_name| !pending.contains(ns_name.as_str()))
+            .take(TARGET_FETCHES_PER_USE)
+            .cloned()
+            .collect();
+        for ns_name in names {
+            pending.insert(ns_name.clone());
+            let resolver = self.clone();
+            runtime.spawn(async move {
+                let mut budget = QueryBudget::for_target_fetch();
+                resolver
+                    .resolve_ns_addrs(&ns_name, lookup_hops, &mut budget)
+                    .await;
+                resolver
+                    .target_fetches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&ns_name);
+            });
+        }
     }
 
     /// Returns the addresses of a name server name, from the NS address cache or
@@ -1390,6 +1483,55 @@ mod tests {
 
         assert_eq!(root_queries.load(Ordering::SeqCst), 1);
         assert_eq!(leaf_queries.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn glue_less_name_servers_are_resolved_in_the_background() {
+        let (root, _) = spawn_server(|q, _| {
+            let question = &q.questions[0];
+            if question.name.to_string().starts_with("ns2.other.test") {
+                let answers = if question.record_type == RecordType::A {
+                    vec![a_rr("ns2.other.test", [192, 0, 2, 53])]
+                } else {
+                    vec![]
+                };
+                make_msg(ResponseCode::NoError, answers, vec![], vec![])
+            } else {
+                make_msg(
+                    ResponseCode::NoError,
+                    vec![],
+                    vec![
+                        ns_rr("example.test", "ns1.example.test"),
+                        ns_rr("example.test", "ns2.other.test"),
+                    ],
+                    vec![],
+                )
+            }
+        })
+        .await;
+        let (leaf, _) = spawn_server(|q, _| answer_for(q)).await;
+        let resolver = IterativeResolver::default()
+            .with_root_hints(vec![root])
+            .with_ns_addrs([("ns1.example.test", leaf)]);
+
+        assert!(resolve(&resolver, 1, "a.example.test").await.is_some());
+        // The query was answered by the pinned server without waiting for the
+        // glue-less name, whose lookup finishes on its own.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !resolver.target_fetches.lock().unwrap().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let ns2: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        assert!(matches!(
+            resolver.ns_addr_cache.lookup("ns2.other.test"),
+            NsAddrLookup::Addrs(addrs) if addrs == vec![ns2]
+        ));
+        let mut delegation =
+            Delegation::from(resolver.delegations.closest("x.example.test").unwrap());
+        delegation.adopt_resolved(&resolver.ns_addr_cache);
+        assert!(delegation.addrs.contains(&ns2));
+        assert!(delegation.unresolved.is_empty());
     }
 
     #[tokio::test]

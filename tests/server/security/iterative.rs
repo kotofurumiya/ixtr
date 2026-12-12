@@ -564,19 +564,25 @@ async fn glueless_ns_failure_is_remembered_across_queries() {
     );
 }
 
-/// Glue-less NS names of a referral are resolved only when no name server
-/// with a known address answers.
+/// A referral naming many glue-less NS names next to a server with a known
+/// address starts only a few background lookups of those names, and the
+/// client's answer does not wait for them.
 ///
-/// The referral lists a glue-less NS name first and a name server whose
-/// address is pinned second. The pinned server answers, so the glue-less name
-/// is never looked up.
+/// The referral lists eight glue-less NS names and one name server whose
+/// address is pinned. The pinned server answers; at most three of the
+/// glue-less names are ever looked up.
 #[tokio::test]
-async fn glueless_ns_is_not_resolved_while_a_known_server_answers() {
+async fn glueless_ns_names_beside_a_known_server_are_looked_up_a_few_at_a_time() {
+    const GLUELESS: usize = 8;
     let referred = AtomicBool::new(false);
     let (addr, received) = spawn_scripted_server(move |request| {
+        let qname = request.questions[0].name.to_string();
         // The same server plays the root, which refers the first query, and
-        // the pinned name server, which answers the repeated one.
-        if referred.swap(true, Ordering::SeqCst) {
+        // the pinned name server, which answers the repeated one. Lookups of
+        // the glue-less names get an empty answer.
+        if qname.starts_with("ns") {
+            response(request, ResponseCode::NoError, vec![], vec![])
+        } else if referred.swap(true, Ordering::SeqCst) {
             let answer = DnsResourceRecord::new(
                 Domain::new("www.target.test"),
                 RecordType::A,
@@ -586,10 +592,10 @@ async fn glueless_ns_is_not_resolved_while_a_known_server_answers() {
             );
             response(request, ResponseCode::NoError, vec![answer], vec![])
         } else {
-            let referral = vec![
-                ns_record("target.test", "ns.glueless.test"),
-                ns_record("target.test", "ns.pinned.test"),
-            ];
+            let mut referral: Vec<_> = (0..GLUELESS)
+                .map(|i| ns_record("target.test", &format!("ns{i}.glueless.test")))
+                .collect();
+            referral.push(ns_record("target.test", "ns.pinned.test"));
             response(request, ResponseCode::NoError, vec![], referral)
         }
     })
@@ -600,12 +606,15 @@ async fn glueless_ns_is_not_resolved_while_a_known_server_answers() {
         .with_ns_addrs([("ns.pinned.test", addr)]);
     let query = DnsMessage::query(1, "www.target.test", RecordType::A).to_bytes();
     let result = resolver.forward(&query).await;
-
     assert!(result.is_ok(), "the pinned name server answers");
-    assert_eq!(
-        times_asked(&received, "ns.glueless.test", RecordType::A),
-        0,
-        "the glue-less NS name must not be looked up while a known server answers"
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let looked_up = (0..GLUELESS)
+        .filter(|i| times_asked(&received, &format!("ns{i}.glueless.test"), RecordType::A) > 0)
+        .count();
+    assert!(
+        (1..=3).contains(&looked_up),
+        "{looked_up} glue-less NS names were looked up"
     );
 }
 

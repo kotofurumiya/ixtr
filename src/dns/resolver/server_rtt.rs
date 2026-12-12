@@ -1,11 +1,16 @@
 //! Remembers how quickly each name server address answers, so the resolver
-//! asks the fastest known server of a zone first and stops waiting for a
-//! silent one after a time sized to that server rather than a fixed timeout.
+//! asks the fastest server of a zone first and stops waiting for a silent one
+//! after a time sized to that server rather than a fixed timeout.
 //!
 //! Each address keeps a smoothed round trip time and a retransmission timeout
 //! computed as in RFC 6298 §2. A timeout doubles the address's retransmission
 //! timeout (RFC 6298 §5.5), which also moves it behind the zone's other
-//! servers. This is the scheme of Unbound's infrastructure cache.
+//! servers. Timeouts follow Unbound's infrastructure cache.
+//!
+//! Addresses never measured rank ahead of measured ones, as in BIND, so each
+//! server of a zone is tried once before the resolver settles on the fastest.
+//! Ranking unknown servers last would keep the resolver on whichever server
+//! answered first, even one on another continent.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -73,10 +78,16 @@ impl<C: Clock> ServerRtt<C> {
         }
     }
 
+    /// Returns where `addr` stands among the servers of a zone: the lower the
+    /// value, the sooner it should be asked. Unmeasured addresses rank first.
+    pub(crate) fn rank(&self, addr: SocketAddr) -> Duration {
+        let now = self.clock.now_monotonic();
+        self.entries
+            .get(&addr, |e| (now < e.until).then_some(e.rto))
+            .unwrap_or(Duration::ZERO)
+    }
+
     /// Returns how long to wait for a reply from `addr`, at most `cap`.
-    ///
-    /// Servers are also ranked by this value: the lower it is, the sooner a
-    /// server is expected to answer.
     pub(crate) fn timeout(&self, addr: SocketAddr, cap: Duration) -> Duration {
         let now = self.clock.now_monotonic();
         self.entries
@@ -101,7 +112,9 @@ impl<C: Clock> ServerRtt<C> {
                 ),
                 None => (rtt, rtt / 2),
             };
-            let rto = (srtt + (rttvar * 4).max(GRANULARITY)).max(MIN_RTO);
+            // Stored without the `MIN_RTO` floor, which `timeout` applies, so
+            // servers faster than the floor still rank by their round trips.
+            let rto = srtt + (rttvar * 4).max(GRANULARITY);
             *slot = Some(Entry {
                 srtt: Some(srtt),
                 rttvar,
@@ -202,6 +215,31 @@ mod tests {
         assert_eq!(rtt.timeout(ip(1), cap), cap);
         rtt.record_reply(ip(1), Duration::from_secs(1));
         assert_eq!(rtt.timeout(ip(1), cap), cap);
+    }
+
+    #[test]
+    fn unmeasured_servers_rank_before_measured_ones() {
+        let (rtt, _) = table();
+        rtt.record_reply(ip(1), Duration::from_millis(120));
+        assert!(rtt.rank(ip(2)) < rtt.rank(ip(1)));
+    }
+
+    #[test]
+    fn servers_faster_than_the_timeout_floor_rank_by_round_trip() {
+        let (rtt, _) = table();
+        rtt.record_reply(ip(1), Duration::from_millis(4));
+        rtt.record_reply(ip(2), Duration::from_millis(8));
+        assert_eq!(rtt.timeout(ip(1), CAP), rtt.timeout(ip(2), CAP));
+        assert!(rtt.rank(ip(1)) < rtt.rank(ip(2)));
+    }
+
+    #[test]
+    fn a_failed_server_ranks_after_unmeasured_and_answering_ones() {
+        let (rtt, _) = table();
+        rtt.record_reply(ip(1), Duration::from_millis(120));
+        rtt.record_failure(ip(2), CAP);
+        assert!(rtt.rank(ip(3)) < rtt.rank(ip(1)));
+        assert!(rtt.rank(ip(1)) < rtt.rank(ip(2)));
     }
 
     #[test]
