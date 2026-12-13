@@ -3,6 +3,12 @@
 FROM rust:1-slim-trixie AS builder
 WORKDIR /build
 
+# tikv-jemalloc-sys builds jemalloc from C source through its configure
+# script and make. The slim image ships gcc but not make.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends make \
+    && rm -rf /var/lib/apt/lists/*
+
 # benches is required: Cargo.toml declares [[bench]] targets and cargo
 # checks their paths even when only building the `ixtr` bin.
 RUN --mount=type=bind,source=src,target=src \
